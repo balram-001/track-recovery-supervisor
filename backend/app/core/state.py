@@ -112,7 +112,7 @@ class EphemeralState:
 
         event = {
             "id": self.total_actions,
-            "timestamp": time.strftime("%H:%M:%S"),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "agent_id": agent_id,
             "status": status,
             "detected_columns": detected_columns or list(raw_payload.keys()),

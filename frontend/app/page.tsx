@@ -920,7 +920,7 @@ export default function ControlRoomPage() {
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className={`font-mono text-xs ${mutedCls}`}>
-                              #{ev.id} · {ev.timestamp}
+                              #{ev.id} · {ev.timestamp.includes("T") && !Number.isNaN(Date.parse(ev.timestamp)) ? new Date(ev.timestamp).toLocaleTimeString() : ev.timestamp}
                             </span>
                             <span
                               className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${getStatusBadgeClass(
