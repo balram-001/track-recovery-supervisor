@@ -1,0 +1,481 @@
+{
+  "name": "Track Recovery Supervisor — Demo Cases",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "manual",
+      "name": "Run demo",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "clean-data-0",
+              "name": "agent_id",
+              "value": "n8n-demo-clean",
+              "type": "string"
+            },
+            {
+              "id": "clean-data-1",
+              "name": "root_goal",
+              "value": "Create valid CRM leads",
+              "type": "string"
+            },
+            {
+              "id": "clean-data-2",
+              "name": "payload",
+              "value": "{\"full_name\":\"Rohan Sharma\",\"email\":\"rohan.demo@example.in\",\"company\":\"Acme Technologies\",\"phone\":\"+919826011223\"}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": false,
+        "options": {}
+      },
+      "id": "clean-data",
+      "name": "Clean lead (200 PASSED)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/v1/proxy/sync",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ agent_id: $json.agent_id, root_goal: $json.root_goal, payload: JSON.parse($json.payload) }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "clean-http",
+      "name": "Send clean lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        640,
+        300
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "fix-data-0",
+              "name": "agent_id",
+              "value": "n8n-demo-fix",
+              "type": "string"
+            },
+            {
+              "id": "fix-data-1",
+              "name": "root_goal",
+              "value": "Create valid CRM leads",
+              "type": "string"
+            },
+            {
+              "id": "fix-data-2",
+              "name": "payload",
+              "value": "{\"full_name\":\"priya patel\",\"email\":\"priya.demo@example.in\",\"company\":\"BetaOps\",\"phone\":\"0044 7700 900077\",\"website\":\"betaops.example\",\"linkedin_url\":\"linkedin.com/in/priya\"}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": false,
+        "options": {}
+      },
+      "id": "fix-data",
+      "name": "Auto-fix lead (200 AUTO_FIXED_AND_PASSED)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        860,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/v1/proxy/sync",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ agent_id: $json.agent_id, root_goal: $json.root_goal, payload: JSON.parse($json.payload) }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "fix-http",
+      "name": "Send auto-fix lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1080,
+        300
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "bad-data-0",
+              "name": "agent_id",
+              "value": "n8n-demo-bad",
+              "type": "string"
+            },
+            {
+              "id": "bad-data-1",
+              "name": "root_goal",
+              "value": "Create valid CRM leads",
+              "type": "string"
+            },
+            {
+              "id": "bad-data-2",
+              "name": "payload",
+              "value": "{\"full_name\":\"Bad Lead\",\"email\":\"bad.demo@example.in\",\"company\":\"404 Not Found\"}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": false,
+        "options": {}
+      },
+      "id": "bad-data",
+      "name": "Bad lead (422 RECOVERED_AND_REANCHORED)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1300,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/v1/proxy/sync",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ agent_id: $json.agent_id, root_goal: $json.root_goal, payload: JSON.parse($json.payload) }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "bad-http",
+      "name": "Send bad lead (keep 422)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1520,
+        300
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "repeat-data-0",
+              "name": "agent_id",
+              "value": "n8n-demo-repeat",
+              "type": "string"
+            },
+            {
+              "id": "repeat-data-1",
+              "name": "root_goal",
+              "value": "Create valid CRM leads",
+              "type": "string"
+            },
+            {
+              "id": "repeat-data-2",
+              "name": "payload",
+              "value": "{\"full_name\":\"Repeat Lead\",\"email\":\"repeat.demo@example.in\",\"company\":\"Repeat Corp\",\"phone\":\"+14155552671\"}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": false,
+        "options": {}
+      },
+      "id": "repeat-data",
+      "name": "Repeat lead ×4",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1740,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/v1/proxy/sync",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ agent_id: $json.agent_id, root_goal: $json.root_goal, payload: JSON.parse($json.payload) }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "repeat-1",
+      "name": "Repeat 1",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1960,
+        300
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/v1/proxy/sync",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "{\"agent_id\": \"n8n-demo-repeat\", \"root_goal\": \"Create valid CRM leads\", \"payload\": {\"full_name\":\"Repeat Lead\",\"email\":\"repeat.demo@example.in\",\"company\":\"Repeat Corp\",\"phone\":\"+14155552671\"}}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "repeat-2",
+      "name": "Repeat 2 (BLOCKED_DUPLICATE)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2180,
+        300
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/v1/proxy/sync",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "{\"agent_id\": \"n8n-demo-repeat\", \"root_goal\": \"Create valid CRM leads\", \"payload\": {\"full_name\":\"Repeat Lead\",\"email\":\"repeat.demo@example.in\",\"company\":\"Repeat Corp\",\"phone\":\"+14155552671\"}}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "repeat-3",
+      "name": "Repeat 3 (BLOCKED_DUPLICATE)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2400,
+        300
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/v1/proxy/sync",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "{\"agent_id\": \"n8n-demo-repeat\", \"root_goal\": \"Create valid CRM leads\", \"payload\": {\"full_name\":\"Repeat Lead\",\"email\":\"repeat.demo@example.in\",\"company\":\"Repeat Corp\",\"phone\":\"+14155552671\"}}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "repeat-4",
+      "name": "Repeat 4 (LOOP_BLOCKED)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2620,
+        300
+      ],
+      "continueOnFail": true
+    }
+  ],
+  "connections": {
+    "Run demo": {
+      "main": [
+        [
+          {
+            "node": "Clean lead (200 PASSED)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean lead (200 PASSED)": {
+      "main": [
+        [
+          {
+            "node": "Send clean lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send clean lead": {
+      "main": [
+        [
+          {
+            "node": "Auto-fix lead (200 AUTO_FIXED_AND_PASSED)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auto-fix lead (200 AUTO_FIXED_AND_PASSED)": {
+      "main": [
+        [
+          {
+            "node": "Send auto-fix lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send auto-fix lead": {
+      "main": [
+        [
+          {
+            "node": "Bad lead (422 RECOVERED_AND_REANCHORED)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bad lead (422 RECOVERED_AND_REANCHORED)": {
+      "main": [
+        [
+          {
+            "node": "Send bad lead (keep 422)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send bad lead (keep 422)": {
+      "main": [
+        [
+          {
+            "node": "Repeat lead ×4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Repeat lead ×4": {
+      "main": [
+        [
+          {
+            "node": "Repeat 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Repeat 1": {
+      "main": [
+        [
+          {
+            "node": "Repeat 2 (BLOCKED_DUPLICATE)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Repeat 2 (BLOCKED_DUPLICATE)": {
+      "main": [
+        [
+          {
+            "node": "Repeat 3 (BLOCKED_DUPLICATE)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Repeat 3 (BLOCKED_DUPLICATE)": {
+      "main": [
+        [
+          {
+            "node": "Repeat 4 (LOOP_BLOCKED)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1"
+}
