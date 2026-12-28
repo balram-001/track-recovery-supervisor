@@ -42,43 +42,43 @@ interface ControlEvent {
 const RULE_META: Record<string, { label: string; desc: string }> = {
   block_duplicates: {
     label: "Duplicate Email Shield",
-    desc: "Same session mein repeat email block karta hai",
+    desc: "Blocks repeated emails within the same session",
   },
   block_duplicate_domains: {
     label: "Duplicate Domain Shield",
-    desc: "Same company domain dubara aane par rokta hai (public mails chhod kar)",
+    desc: "Blocks repeated company domains, excluding public email providers",
   },
   block_error_text: {
     label: "Error & HTML Shield",
-    desc: "404, 502, Cloudflare, captcha aur HTML tags block karta hai",
+    desc: "Blocks 404, 502, Cloudflare, CAPTCHA, and HTML-tag content",
   },
   block_fake_contacts: {
     label: "Fake Email / Phone Shield",
-    desc: "test@test.com aur 9999999999 jaise dummy contacts rokta hai",
+    desc: "Blocks dummy contacts such as test@test.com and 9999999999",
   },
   auto_fix_casing: {
     label: "Name Casing Auto-Fix",
-    desc: '"rohan sharma" ko "Rohan Sharma" banata hai',
+    desc: 'Converts "rohan sharma" to "Rohan Sharma"',
   },
   auto_format_phones: {
     label: "Phone Auto-Normalize",
-    desc: "International (+/00) numbers ko E.164 banata hai; local numbers ko country hint ke saath normalize karta hai",
+    desc: "Converts international (+/00) numbers to E.164 and normalizes local numbers using the country hint",
   },
   strict_phone_check: {
     label: "Strict Phone Check",
-    desc: "8 digit se chhote ya invalid phone number block karta hai",
+    desc: "Blocks invalid phone numbers or numbers shorter than 8 digits",
   },
   auto_normalize_url: {
     label: "URL Auto-Normalize",
-    desc: "Website/LinkedIn ke aage https:// jodta hai",
+    desc: "Adds https:// to website and LinkedIn URLs",
   },
   loop_breaker: {
     label: "SHA-256 Loop Breaker",
-    desc: "Same payload 3 se zyada baar aane par infinite loop todta hai",
+    desc: "Breaks an infinite loop when the same payload arrives more than 3 times",
   },
   verify_source_text: {
     label: "Source Text Match Shield",
-    desc: "AI payload ko raw source_text se match karta hai (20k/1.5L normalizer, RAM-only)",
+    desc: "Matches the AI payload against raw source_text (20k/1.5L normalizer, RAM-only)",
   },
 };
 
@@ -272,7 +272,7 @@ export default function ControlRoomPage() {
         );
       }
     } catch {
-      showToast("Backend connect nahi hua — server check karo.");
+      showToast("Could not connect to the backend — check the server.");
     } finally {
       setBusyRule(null);
     }
@@ -291,13 +291,13 @@ export default function ControlRoomPage() {
         setKpis((prev) => ({ ...prev, frozen_all: nextFrozen }));
         showToast(
           nextFrozen
-            ? "FREEZE ALL active — sab CRM writes ruk gaye."
-            : "Agents resumed — proxy wapas active hai."
+            ? "FREEZE ALL is active — all CRM writes are paused."
+            : "Agents resumed — the proxy is active again."
         );
         fetchDashboard();
       }
     } catch {
-      showToast("Freeze toggle fail — backend running hai?");
+      showToast("Could not update freeze status — is the backend running?");
     } finally {
       setBusyFreeze(false);
     }
@@ -342,7 +342,7 @@ export default function ControlRoomPage() {
       );
       await fetchDashboard();
     } catch {
-      showToast("Simulation request fail — FastAPI server chalu karo.");
+      showToast("Simulation request failed — start the FastAPI server.");
     } finally {
       setBusySim(null);
     }
@@ -506,7 +506,7 @@ export default function ControlRoomPage() {
             }`}
           >
             Backend <span className="font-mono font-semibold">{API_BASE}</span>{" "}
-            se connect nahi ho pa raha. Dusre CMD terminal mein{" "}
+            could not be reached. In another Command Prompt window, run{" "}
             <span
               className={`rounded px-1.5 py-0.5 font-mono text-xs ${
                 isDark
@@ -516,7 +516,7 @@ export default function ControlRoomPage() {
             >
               uvicorn app.main:app --reload
             </span>{" "}
-            chala kar 2 second wait karo.
+            and wait 2 seconds.
           </div>
         )}
 
@@ -607,8 +607,8 @@ export default function ControlRoomPage() {
                 Quick Test Simulator
               </h2>
               <p className={`text-xs ${mutedCls}`}>
-                Bina /docs khole yahin se core rules aur Day 4 source-grounding
-                cases test karo
+                Test core rules and Day 4 source-grounding cases here without
+                opening /docs
               </p>
             </div>
 
@@ -635,7 +635,7 @@ export default function ControlRoomPage() {
                       phone: "98260 48129",
                       budget_inr: 20000,
                     },
-                    `Hi, main Rohan Sharma hoon Acme Labs Pvt Ltd se. Call +91 98260-48129 or email ${email}. Budget is 20k.`
+                    `Hi, I am Rohan Sharma from Acme Labs Pvt Ltd. Call +91 98260-48129 or email ${email}. Budget is 20k.`
                   );
                 }}
                 className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
@@ -662,7 +662,7 @@ export default function ControlRoomPage() {
                       phone: "97550 38291",
                       budget_inr: 80000,
                     },
-                    `Hi, main Vikram Patel hoon BetaOps se. Email: ${email}, phone: 97550 38291, budget: 50k INR.`
+                    `Hi, I am Vikram Patel from BetaOps. Email: ${email}, phone: 97550 38291, budget: 50k INR.`
                   );
                 }}
                 className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
@@ -691,7 +691,7 @@ export default function ControlRoomPage() {
                       phone: "9981274620",
                       budget_inr: 50000,
                     },
-                    `Hi amit@gammait-${tag}.in, main Neha Joshi hoon GammaIT se (${email}, 9981274620). Old quote 20k tha, revised budget 50k hai.`
+                    `Hi amit@gammait-${tag}.in, I am Neha Joshi from GammaIT (${email}, 9981274620). The old quote was 20k; the revised budget is 50k.`
                   );
                 }}
                 className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
@@ -870,11 +870,11 @@ export default function ControlRoomPage() {
 
               {events.length === 0 ? (
                 <div className={`px-4 py-12 text-center text-sm ${mutedCls}`}>
-                  Abhi koi event nahi aaya. Upar diye{" "}
+                  No events have arrived yet. Click any of the{" "}
                   <span className={`font-medium ${titleCls}`}>
                     Quick Test Simulator
                   </span>{" "}
-                  buttons mein se koi bhi click karke dekho.
+                  buttons above to get started.
                 </div>
               ) : (
                 <div
@@ -1293,14 +1293,14 @@ export default function ControlRoomPage() {
                   Rule Engine Toggles
                 </h2>
                 <p className={`mt-0.5 text-xs ${mutedCls}`}>
-                  Real-time switches (RAM state — turant effect)
+                  Real-time switches (RAM state — takes effect immediately)
                 </p>
               </div>
 
               <div className="mt-3 space-y-2.5">
                 {Object.entries(rules).length === 0 ? (
                   <p className={`py-4 text-center text-xs ${mutedCls}`}>
-                    Rules load ho rahe hain...
+                    Loading rules...
                   </p>
                 ) : (
                   Object.entries(rules).map(([key, enabled]) => {
