@@ -542,6 +542,7 @@ def compute_trust_score(
     auto_fixes: list[str],
     source_result: dict[str, Any],
     is_loop: bool = False,
+    rule_ambiguity_flags: list[str] | None = None,
 ) -> tuple[int, str]:
     """Return (trust_score_0_to_100, review_flag: CLEAN | NEEDS_REVIEW | BLOCKED)."""
     if is_loop:
@@ -549,14 +550,16 @@ def compute_trust_score(
     if core_errors:
         return max(0, min(20, 20 - 5 * len(core_errors))), "BLOCKED"
 
+    extra_flags = rule_ambiguity_flags or []
     score = 100
     score -= min(10, 3 * len(auto_fixes))
     score += source_result.get("score_delta", 0)
+    score -= min(25, 15 * len(extra_flags))
     score = max(0, min(100, score))
 
     source_check = source_result.get("source_check", "SKIPPED")
     if source_check == "MISMATCH" or score < 55:
         return score, "BLOCKED"
-    if source_check == "NEEDS_REVIEW" or score < 80:
+    if source_check == "NEEDS_REVIEW" or extra_flags or score < 80:
         return min(score, 75), "NEEDS_REVIEW"
     return score, "CLEAN"

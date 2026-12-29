@@ -80,6 +80,10 @@ const RULE_META: Record<string, { label: string; desc: string }> = {
     label: "Source Text Match Shield",
     desc: "Matches the AI payload against raw source_text (20k/1.5L normalizer, RAM-only)",
   },
+  guard_ambiguous_dates: {
+    label: "Ambiguous Date Shield",
+    desc: "Routes ambiguous DD/MM vs MM/DD dates (e.g. 03/04/25) to NEEDS_REVIEW; auto-fixes clear dates to ISO",
+  },
 };
 
 function getRuleDisplay(ruleKey: string) {
@@ -848,6 +852,31 @@ export default function ControlRoomPage() {
               >
                 {busySim === "loop" ? "Sending..." : "Repeat Lead (Loop x4)"}
               </button>
+
+              <button
+                type="button"
+                disabled={!backendOnline || busySim !== null}
+                onClick={() => {
+                  const tag = randomTag();
+                  runSimulation("ambig_date", {
+                    full_name: "Arjun Mehta",
+                    email: `arjun@docflow-${tag}.in`,
+                    company: "DocFlow Systems",
+                    phone: "+919826055123",
+                    expiry_date: "03/04/25",
+                    renewal_date: "25/04/25",
+                  });
+                }}
+                className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                  isDark
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+                    : "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                }`}
+              >
+                {busySim === "ambig_date"
+                  ? "Sending..."
+                  : "Ambiguous Date (03/04/25)"}
+              </button>
             </div>
           </div>
         </section>
@@ -920,7 +949,11 @@ export default function ControlRoomPage() {
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className={`font-mono text-xs ${mutedCls}`}>
-                              #{ev.id} · {ev.timestamp.includes("T") && !Number.isNaN(Date.parse(ev.timestamp)) ? new Date(ev.timestamp).toLocaleTimeString() : ev.timestamp}
+                              #{ev.id} ·{" "}
+                              {ev.timestamp.includes("T") &&
+                              !Number.isNaN(Date.parse(ev.timestamp))
+                                ? new Date(ev.timestamp).toLocaleTimeString()
+                                : ev.timestamp}
                             </span>
                             <span
                               className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${getStatusBadgeClass(

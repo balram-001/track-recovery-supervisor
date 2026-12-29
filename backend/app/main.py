@@ -19,8 +19,9 @@ from app.rules.source_grounding import (
 
 load_dotenv()
 
-# Ensure the independent source-grounding toggle is registered in /v1/control/rules
+# Ensure independent toggles are registered in /v1/control/rules
 state.rules_enabled.setdefault("verify_source_text", True)
+state.rules_enabled.setdefault("guard_ambiguous_dates", True)
 
 app = FastAPI(title="Track-Recovery Supervisor", version="0.1.0")
 
@@ -214,11 +215,17 @@ async def proxy_sync(request: ProxySyncRequest):
         # Drop raw source_text immediately after matching; never logged or sent to external LLM
         source_text = None
 
+        rule_ambiguity_flags = result.get("ambiguity_flags") or []
+        combined_ambiguity_flags = list(
+            dict.fromkeys([*rule_ambiguity_flags, *source_result["ambiguity_flags"]])
+        )
+
         trust_score, review_flag = compute_trust_score(
             core_errors=[],
             auto_fixes=auto_fix_keys,
             source_result=source_result,
             is_loop=False,
+            rule_ambiguity_flags=rule_ambiguity_flags,
         )
 
         checks_passed = list(result["checks_passed"])
@@ -246,7 +253,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 review_flag=review_flag,
                 source_check=source_result["source_check"],
                 mismatched_fields=source_result["mismatched_fields"],
-                ambiguity_flags=source_result["ambiguity_flags"],
+                ambiguity_flags=combined_ambiguity_flags,
                 source_notes=source_result["notes"],
                 latency_ms=latency_ms,
             )
@@ -295,7 +302,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 review_flag="BLOCKED",
                 source_check=source_result["source_check"],
                 mismatched_fields=source_result["mismatched_fields"],
-                ambiguity_flags=source_result["ambiguity_flags"],
+                ambiguity_flags=combined_ambiguity_flags,
                 source_notes=source_result["notes"],
                 latency_ms=latency_ms,
             )
@@ -325,6 +332,8 @@ async def proxy_sync(request: ProxySyncRequest):
         if review_flag == "NEEDS_REVIEW":
             final_status = "NEEDS_REVIEW"
             recovery_steps = ["FLAGGED_NEEDS_REVIEW"]
+            if any(f.startswith("ambiguous_date:") for f in combined_ambiguity_flags):
+                recovery_steps.insert(0, "AMBIGUOUS_DATE_GUARD")
             forward_res = {
                 "forwarded": False,
                 "status_code": None,
@@ -371,7 +380,7 @@ async def proxy_sync(request: ProxySyncRequest):
             review_flag=review_flag,
             source_check=source_result["source_check"],
             mismatched_fields=source_result["mismatched_fields"],
-            ambiguity_flags=source_result["ambiguity_flags"],
+            ambiguity_flags=combined_ambiguity_flags,
             source_notes=source_result["notes"],
             latency_ms=latency_ms,
         )

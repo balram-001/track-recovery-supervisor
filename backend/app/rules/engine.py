@@ -1,5 +1,6 @@
 import os
 import re
+from datetime import date
 from typing import Any
 
 BASE_FIELDS = {"full_name", "email", "company", "phone", "website"}
@@ -119,6 +120,128 @@ HTML_TAG_RE = re.compile(
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
+MONTH_ABBR = (
+    "",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+SLASH_DATE_RE = re.compile(r"^(\d{1,2})([/\-.])(\d{1,2})\2(\d{2}|\d{4})$")
+DATE_KEY_HINTS = (
+    "date",
+    "expir",
+    "renew",
+    "due",
+    "deadline",
+    "dob",
+    "birth",
+    "valid",
+    "follow",
+    "schedule",
+)
+NON_DATE_KEY_HINTS = ("version", "ver", "ip", "score", "ratio", "code", "id")
+
+
+def _expand_year(year_str: str, key: str) -> int | None:
+    year = int(year_str)
+    if len(year_str) == 4:
+        return year if 1900 <= year <= 2100 else None
+    # Do not guess century on 2-digit birth years
+    if any(tok in key.lower() for tok in ("dob", "birth")):
+        return None
+    return 2000 + year
+
+
+def inspect_date_value(
+    key: str,
+    value: str,
+    date_format_hint: str | None = None,
+) -> tuple[str, str | None, str | None]:
+    """Return (normalized_value, check_note, ambiguity_flag).
+    Ambiguous DD/MM vs MM/DD dates (both <= 12 and unequal) stay untouched and get flagged.
+    Unambiguous dates normalize safely to ISO YYYY-MM-DD.
+    """
+    trimmed = value.strip()
+    match = SLASH_DATE_RE.match(trimmed)
+    if not match:
+        return trimmed, None, None
+
+    key_lower = key.lower()
+    p1_str, sep, p2_str, year_str = match.groups()
+
+    if any(tok in key_lower for tok in NON_DATE_KEY_HINTS) and "date" not in key_lower:
+        return trimmed, None, None
+    if sep == "." and not any(tok in key_lower for tok in DATE_KEY_HINTS):
+        return trimmed, None, None
+
+    p1, p2 = int(p1_str), int(p2_str)
+    full_year = _expand_year(year_str, key)
+    if full_year is None:
+        return (
+            trimmed,
+            None,
+            f"ambiguous_date:{key} ({trimmed} -> 2-digit birth year century unclear)",
+        )
+
+    hint = (date_format_hint or "").strip().upper()
+    month: int | None = None
+    day: int | None = None
+
+    if hint in ("DMY", "DD/MM/YYYY", "DD/MM/YY", "DD-MM-YYYY", "DD-MM-YY"):
+        day, month = p1, p2
+    elif hint in ("MDY", "MM/DD/YYYY", "MM/DD/YY", "MM-DD-YYYY", "MM-DD-YY"):
+        month, day = p1, p2
+    elif 1 <= p1 <= 12 and 1 <= p2 <= 12:
+        if p1 == p2:
+            month, day = p1, p2
+        else:
+            valid_mdy = valid_dmy = True
+            try:
+                date(full_year, p1, p2)
+            except ValueError:
+                valid_mdy = False
+            try:
+                date(full_year, p2, p1)
+            except ValueError:
+                valid_dmy = False
+
+            if valid_mdy and valid_dmy:
+                return (
+                    trimmed,
+                    None,
+                    f"ambiguous_date:{key} ({trimmed} -> {MONTH_ABBR[p1]} {p2} vs {MONTH_ABBR[p2]} {p1})",
+                )
+            if valid_dmy:
+                day, month = p1, p2
+            elif valid_mdy:
+                month, day = p1, p2
+    elif p1 > 12 and 1 <= p2 <= 12:
+        day, month = p1, p2
+    elif p2 > 12 and 1 <= p1 <= 12:
+        month, day = p1, p2
+    else:
+        return trimmed, None, None
+
+    if month is None or day is None:
+        return trimmed, None, None
+
+    try:
+        iso_date = date(full_year, month, day).isoformat()
+    except ValueError:
+        return trimmed, None, None
+
+    return iso_date, f"{key}_iso_normalized", None
+
 
 def normalize_phone(
     phone: str | None,
@@ -231,6 +354,7 @@ def evaluate_payload(
     seen_domains: set[str] | None = None,
 ) -> dict[str, Any]:
     checks_passed: list[str] = []
+    ambiguity_flags: list[str] = []
     updated = dict(payload_dict)
     active_domains = seen_domains or set()
 
@@ -248,6 +372,7 @@ def evaluate_payload(
         return {
             "status": status,
             "checks_passed": checks_passed,
+            "ambiguity_flags": ambiguity_flags,
             "error_caught": error_caught,
             "re_anchor_instruction": re_anchor_instruction,
             "detected_columns": detected_columns,
@@ -344,6 +469,20 @@ def evaluate_payload(
                     auto_fixed = True
                 if extra_url_note:
                     checks_passed.append(f"{key}_normalized")
+            elif rules_enabled.get("guard_ambiguous_dates", True) and trimmed:
+                date_hint = updated.get("date_format")
+                norm_date, date_note, date_flag = inspect_date_value(
+                    key,
+                    trimmed,
+                    str(date_hint) if isinstance(date_hint, str) else None,
+                )
+                if date_flag:
+                    ambiguity_flags.append(date_flag)
+                elif norm_date != trimmed:
+                    updated[key] = norm_date
+                    auto_fixed = True
+                if date_note:
+                    checks_passed.append(date_note)
 
     # 4. Duplicate email & domain checks
     domain = email.split("@")[-1] if "@" in email else ""

@@ -21,6 +21,7 @@ class EphemeralState:
             "auto_normalize_url": True,
             "loop_breaker": True,
             "verify_source_text": True,
+            "guard_ambiguous_dates": True,
         }
 
         # RAM-only duplicate trackers: {value: timestamp}
