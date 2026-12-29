@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 
 export interface SupervisorEvent {
   id?: number;
+  record_ref?: string | null;
   timestamp?: string;
   agent_id?: string;
   status: string;
@@ -17,8 +18,11 @@ export interface SupervisorEvent {
   drift_mode?: string | null;
   forwarded?: boolean;
   forward_status_code?: number | null;
+  forward_detail?: string | null;
+  review_forwarded?: boolean;
+  can_resolve?: boolean;
   trust_score?: number | null;
-  review_flag?: "CLEAN" | "NEEDS_REVIEW" | "BLOCKED" | string | null;
+  review_flag?: "CLEAN" | "NEEDS_REVIEW" | "BLOCKED" | "REJECTED" | string | null;
   source_check?: "PASSED" | "MISMATCH" | "NEEDS_REVIEW" | "SKIPPED" | string | null;
   mismatched_fields?: { field: string; reason: string }[];
   ambiguity_flags?: string[];
@@ -29,18 +33,66 @@ interface DiffModalProps {
   event: SupervisorEvent | null;
   onClose: () => void;
   isDark?: boolean;
+  onResolve?: (
+    eventId: number,
+    action: "approve" | "reject",
+    updatedPayload?: Record<string, unknown>
+  ) => Promise<void>;
+  resolving?: boolean;
 }
+
+const MONTH_NAMES = [
+  "",
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
 
 function formatValue(obj: Record<string, unknown>, key: string): string {
   if (!(key in obj) || obj[key] === undefined) return "—";
   return JSON.stringify(obj[key]);
 }
 
+function getAmbiguousDateOptions(
+  rawValue: unknown
+): { label: string; iso: string }[] {
+  if (typeof rawValue !== "string") return [];
+  const match = rawValue
+    .trim()
+    .match(/^(\d{1,2})([/\-.])(\d{1,2})\2(\d{2}|\d{4})$/);
+  if (!match) return [];
+  const p1 = Number(match[1]);
+  const p2 = Number(match[3]);
+  const yearStr = match[4];
+  const year = yearStr.length === 2 ? 2000 + Number(yearStr) : Number(yearStr);
+  if (p1 < 1 || p1 > 12 || p2 < 1 || p2 > 12 || p1 === p2) return [];
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const mdyIso = `${year}-${pad(p1)}-${pad(p2)}`;
+  const dmyIso = `${year}-${pad(p2)}-${pad(p1)}`;
+  return [
+    { label: `Use ${MONTH_NAMES[p1]} ${p2} (${mdyIso})`, iso: mdyIso },
+    { label: `Use ${MONTH_NAMES[p2]} ${p1} (${dmyIso})`, iso: dmyIso },
+  ];
+}
+
 export default function DiffModal({
   event,
   onClose,
   isDark = false,
+  onResolve,
+  resolving = false,
 }: DiffModalProps) {
+  const [draftPayload, setDraftPayload] = useState<Record<string, unknown>>({});
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -48,6 +100,14 @@ export default function DiffModal({
     if (event) window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [event, onClose]);
+
+  useEffect(() => {
+    if (event) {
+      setDraftPayload({ ...(event.cleaned_payload ?? event.raw_payload ?? {}) });
+    } else {
+      setDraftPayload({});
+    }
+  }, [event]);
 
   if (!event) return null;
 
@@ -58,6 +118,13 @@ export default function DiffModal({
   );
   const mismatchedSet = new Set(
     (event.mismatched_fields ?? []).map((m) => m.field)
+  );
+
+  const canHumanResolve = Boolean(
+    event.status === "NEEDS_REVIEW" &&
+      event.can_resolve !== false &&
+      typeof event.id === "number" &&
+      onResolve
   );
 
   const hasScore = typeof event.trust_score === "number";
@@ -97,6 +164,17 @@ export default function DiffModal({
       : isDark
       ? "border-slate-700 bg-slate-900 text-slate-300"
       : "border-slate-200 bg-slate-100 text-slate-600";
+
+  const handleFieldChange = (key: string, nextStr: string) => {
+    const orig = (after ?? before)[key];
+    setDraftPayload((prev) => ({
+      ...prev,
+      [key]:
+        typeof orig === "number" && nextStr.trim() !== "" && !Number.isNaN(Number(nextStr))
+          ? Number(nextStr)
+          : nextStr,
+    }));
+  };
 
   return (
     <div
@@ -188,6 +266,18 @@ export default function DiffModal({
               {event.status}
             </strong>
           </span>
+          {event.record_ref && (
+            <span>
+              Slot Ref:{" "}
+              <strong
+                className={`font-mono ${
+                  isDark ? "text-sky-300" : "text-sky-700"
+                }`}
+              >
+                {event.record_ref}
+              </strong>
+            </span>
+          )}
           {event.agent_id && (
             <span>
               Agent:{" "}
@@ -212,6 +302,131 @@ export default function DiffModal({
             RAM-only check — raw source_text not stored
           </span>
         </div>
+
+        {/* Human Review Action Panel (only for active NEEDS_REVIEW events) */}
+        {canHumanResolve && (
+          <div
+            className={`border-b px-5 py-4 ${
+              isDark
+                ? "border-amber-500/30 bg-amber-950/20"
+                : "border-amber-200 bg-amber-50/70"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3
+                  className={`text-xs font-semibold uppercase tracking-wider ${
+                    isDark ? "text-amber-300" : "text-amber-900"
+                  }`}
+                >
+                  Human Review Required — Fix &amp; Resume or Cancel
+                </h3>
+                <p
+                  className={`mt-0.5 text-xs ${
+                    isDark ? "text-amber-200/80" : "text-amber-800"
+                  }`}
+                >
+                  Other leads keep running non-stop. Confirm the right value to
+                  resume this exact slot, or cancel it.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {Object.keys(draftPayload).map((key) => {
+                const rawVal = before[key];
+                const currentVal = draftPayload[key];
+                const dateOpts = getAmbiguousDateOptions(rawVal);
+                const isAmbiguousField = (event.ambiguity_flags ?? []).some((f) =>
+                  f.includes(key)
+                );
+
+                return (
+                  <div
+                    key={`edit-${key}`}
+                    className={`rounded-lg border p-2.5 ${
+                      isAmbiguousField
+                        ? isDark
+                          ? "border-amber-500/50 bg-slate-900/90"
+                          : "border-amber-300 bg-white"
+                        : isDark
+                        ? "border-slate-800 bg-slate-900/60"
+                        : "border-slate-200 bg-white"
+                    }`}
+                  >
+                    <label
+                      className={`block font-mono text-[11px] font-medium ${
+                        isAmbiguousField
+                          ? isDark
+                            ? "text-amber-300"
+                            : "text-amber-800"
+                          : isDark
+                          ? "text-slate-400"
+                          : "text-slate-600"
+                      }`}
+                    >
+                      {key}
+                      {isAmbiguousField ? " (needs confirmation)" : ""}
+                    </label>
+                    <input
+                      type="text"
+                      value={currentVal === null || currentVal === undefined ? "" : String(currentVal)}
+                      onChange={(e) => handleFieldChange(key, e.target.value)}
+                      className={`mt-1 w-full rounded-md border px-2 py-1 font-mono text-xs outline-none ${
+                        isDark
+                          ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-sky-500"
+                          : "border-slate-200 bg-slate-50 text-slate-900 focus:border-sky-500"
+                      }`}
+                    />
+                    {dateOpts.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {dateOpts.map((opt) => (
+                          <button
+                            key={opt.iso}
+                            type="button"
+                            onClick={() => handleFieldChange(key, opt.iso)}
+                            className={`cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                              String(currentVal) === opt.iso
+                                ? "border-emerald-600 bg-emerald-600 text-white"
+                                : isDark
+                                ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                                : "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="mt-3.5 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={resolving}
+                onClick={() => onResolve!(event.id!, "approve", draftPayload)}
+                className="cursor-pointer rounded-lg border border-emerald-600 bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {resolving ? "Processing..." : "Approve & Resume"}
+              </button>
+              <button
+                type="button"
+                disabled={resolving}
+                onClick={() => onResolve!(event.id!, "reject")}
+                className={`cursor-pointer rounded-lg border px-4 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                  isDark
+                    ? "border-rose-500/50 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+                    : "border-rose-300 bg-white text-rose-700 hover:bg-rose-50"
+                }`}
+              >
+                Cancel / Reject
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Side-by-Side JSON */}
         <div className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2">
@@ -335,6 +550,19 @@ export default function DiffModal({
             isDark ? "border-slate-800" : "border-slate-200"
           }`}
         >
+          {event.forward_detail && (
+            <div
+              className={`rounded-lg border p-3 ${
+                isDark
+                  ? "border-slate-700 bg-slate-900/70 text-slate-300"
+                  : "border-slate-200 bg-slate-50 text-slate-700"
+              }`}
+            >
+              <span className="font-semibold">Routing Status:</span>{" "}
+              {event.forward_detail}
+            </div>
+          )}
+
           {event.error_caught && (
             <div
               className={`rounded-lg border p-3 ${

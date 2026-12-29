@@ -31,6 +31,9 @@ class EphemeralState:
         # RAM-only per-agent hash window: {agent_id: deque[(sha256, timestamp)]}
         self._agent_fingerprints: dict[str, deque[tuple[str, float]]] = {}
 
+        # RAM-only pending NEEDS_REVIEW context keyed by event_id
+        self.pending_reviews: dict[int, dict[str, Any]] = {}
+
         # KPI metrics
         self.total_actions: int = 0
         self.clean_pass: int = 0
@@ -74,6 +77,42 @@ class EphemeralState:
         repeat_count = sum(1 for fp, _ in fresh_window if fp == fingerprint)
         return repeat_count > self.loop_threshold, repeat_count
 
+    def store_pending_review(
+        self,
+        event_id: int,
+        agent_id: str,
+        root_goal: str,
+        destination_webhook: str | None,
+        record_ref: str | None,
+        cleaned_payload: dict[str, Any],
+    ) -> None:
+        self.pending_reviews[event_id] = {
+            "agent_id": agent_id,
+            "root_goal": root_goal,
+            "destination_webhook": destination_webhook,
+            "record_ref": record_ref,
+            "cleaned_payload": dict(cleaned_payload),
+        }
+
+    def get_pending_review(self, event_id: int) -> dict[str, Any] | None:
+        return self.pending_reviews.get(event_id)
+
+    def pop_pending_review(self, event_id: int) -> dict[str, Any] | None:
+        return self.pending_reviews.pop(event_id, None)
+
+    def get_event(self, event_id: int) -> dict[str, Any] | None:
+        for ev in self.events:
+            if ev.get("id") == event_id:
+                return ev
+        return None
+
+    def update_event(self, event_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        ev = self.get_event(event_id)
+        if not ev:
+            return None
+        ev.update(updates)
+        return ev
+
     def record_event(
         self,
         agent_id: str,
@@ -87,6 +126,10 @@ class EphemeralState:
         drift_mode: str | None = None,
         forwarded: bool = False,
         forward_status_code: int | None = None,
+        forward_detail: str | None = None,
+        review_forwarded: bool = False,
+        record_ref: str | None = None,
+        can_resolve: bool = False,
         detected_columns: list[str] | None = None,
         extra_columns: list[str] | None = None,
         trust_score: int | None = None,
@@ -113,6 +156,7 @@ class EphemeralState:
 
         event = {
             "id": self.total_actions,
+            "record_ref": record_ref,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "agent_id": agent_id,
             "status": status,
@@ -126,6 +170,9 @@ class EphemeralState:
             "drift_mode": drift_mode,
             "forwarded": forwarded,
             "forward_status_code": forward_status_code,
+            "forward_detail": forward_detail,
+            "review_forwarded": review_forwarded,
+            "can_resolve": can_resolve,
             "trust_score": trust_score,
             "review_flag": review_flag,
             "source_check": source_check,
@@ -134,6 +181,13 @@ class EphemeralState:
             "latency_ms": round(latency_ms, 2),
         }
         self.events.appendleft(event)
+
+        # Keep pending_reviews aligned with the bounded RAM event deque
+        active_ids = {ev["id"] for ev in self.events}
+        stale_ids = [eid for eid in self.pending_reviews if eid not in active_ids]
+        for eid in stale_ids:
+            self.pending_reviews.pop(eid, None)
+
         return event
 
     def get_kpis(self) -> dict[str, Any]:

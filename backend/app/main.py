@@ -1,4 +1,6 @@
 import time
+from typing import Any, Literal
+
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,7 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.core.drift import observe_drift
-from app.core.forwarder import forward_to_destination
+from app.core.forwarder import forward_to_destination, forward_to_review_webhook
 from app.core.masker import mask_payload
 from app.core.state import state
 from app.models.schemas import ProxySyncRequest, ProxySyncResponse
@@ -47,6 +49,11 @@ class FreezeRequest(BaseModel):
     frozen: bool
 
 
+class ResolveReviewRequest(BaseModel):
+    action: Literal["approve", "reject"]
+    updated_payload: dict[str, Any] | None = None
+
+
 def _serialize_resp(resp: ProxySyncResponse) -> dict:
     data = resp.model_dump()
     if not data.get("extra_columns"):
@@ -71,6 +78,8 @@ async def proxy_sync(request: ProxySyncRequest):
     source_text = request.source_text
     request.source_text = None
     dest_webhook = (request.destination_webhook or "").strip() or None
+    review_webhook = (request.review_webhook or "").strip() or None
+    record_ref = (request.record_ref or "").strip() or None
 
     try:
         # 0. Global Kill-Switch check
@@ -78,6 +87,7 @@ async def proxy_sync(request: ProxySyncRequest):
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
             steps = ["FREEZE", "HALT_ALL_WRITES"]
             resp = ProxySyncResponse(
+                record_ref=record_ref,
                 status="FROZEN",
                 recovery_steps=steps,
                 error_caught="Global FREEZE ALL switch is active.",
@@ -89,7 +99,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 source_check="SKIPPED",
                 latency_ms=latency_ms,
             )
-            state.record_event(
+            ev = state.record_event(
                 agent_id=request.agent_id,
                 status=resp.status,
                 raw_payload=raw_payload,
@@ -98,12 +108,14 @@ async def proxy_sync(request: ProxySyncRequest):
                 re_anchor_instruction=resp.re_anchor_instruction,
                 latency_ms=latency_ms,
                 recovery_steps=steps,
+                record_ref=record_ref,
                 detected_columns=detected_columns,
                 extra_columns=extra_columns,
                 trust_score=resp.trust_score,
                 review_flag=resp.review_flag,
                 source_check=resp.source_check,
             )
+            resp.event_id = ev["id"]
             return JSONResponse(status_code=503, content=_serialize_resp(resp))
 
         # 1. Local PII Masker (RAM-only, includes dynamic columns)
@@ -117,6 +129,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 steps = ["FREEZE", "ROLLBACK_PRE_COMMIT", "BREAK_LOOP", "RE_ANCHOR"]
                 resp = ProxySyncResponse(
+                    record_ref=record_ref,
                     status="LOOP_BLOCKED",
                     recovery_steps=steps,
                     error_caught=(
@@ -135,7 +148,7 @@ async def proxy_sync(request: ProxySyncRequest):
                     source_check="SKIPPED",
                     latency_ms=latency_ms,
                 )
-                state.record_event(
+                ev = state.record_event(
                     agent_id=request.agent_id,
                     status=resp.status,
                     raw_payload=raw_payload,
@@ -145,12 +158,14 @@ async def proxy_sync(request: ProxySyncRequest):
                     latency_ms=latency_ms,
                     recovery_steps=steps,
                     drift_mode=resp.drift_mode,
+                    record_ref=record_ref,
                     detected_columns=detected_columns,
                     extra_columns=extra_columns,
                     trust_score=resp.trust_score,
                     review_flag=resp.review_flag,
                     source_check=resp.source_check,
                 )
+                resp.event_id = ev["id"]
                 return JSONResponse(status_code=422, content=_serialize_resp(resp))
 
         # 3. Deterministic Rule Gate (100% Python, dynamic columns + expanded rules)
@@ -168,6 +183,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 is_loop=False,
             )
             resp = ProxySyncResponse(
+                record_ref=record_ref,
                 status=result["status"],
                 checks_passed=result["checks_passed"],
                 recovery_steps=steps,
@@ -182,7 +198,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 source_check="SKIPPED",
                 latency_ms=latency_ms,
             )
-            state.record_event(
+            ev = state.record_event(
                 agent_id=request.agent_id,
                 status=resp.status,
                 raw_payload=raw_payload,
@@ -191,12 +207,14 @@ async def proxy_sync(request: ProxySyncRequest):
                 re_anchor_instruction=resp.re_anchor_instruction,
                 latency_ms=latency_ms,
                 recovery_steps=steps,
+                record_ref=record_ref,
                 detected_columns=resp.detected_columns,
                 extra_columns=result["extra_columns"],
                 trust_score=resp.trust_score,
                 review_flag=resp.review_flag,
                 source_check=resp.source_check,
             )
+            resp.event_id = ev["id"]
             return JSONResponse(status_code=422, content=_serialize_resp(resp))
 
         # 3B. Universal source_text Cross-Check (RAM-only, independent toggle)
@@ -238,6 +256,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 f"{m['field']} ({m['reason']})" for m in source_result["mismatched_fields"]
             )
             resp = ProxySyncResponse(
+                record_ref=record_ref,
                 status="SOURCE_MISMATCH",
                 checks_passed=checks_passed,
                 recovery_steps=steps,
@@ -257,7 +276,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 source_notes=source_result["notes"],
                 latency_ms=latency_ms,
             )
-            state.record_event(
+            ev = state.record_event(
                 agent_id=request.agent_id,
                 status=resp.status,
                 raw_payload=raw_payload,
@@ -266,6 +285,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 re_anchor_instruction=resp.re_anchor_instruction,
                 latency_ms=latency_ms,
                 recovery_steps=steps,
+                record_ref=record_ref,
                 detected_columns=resp.detected_columns,
                 extra_columns=result["extra_columns"],
                 trust_score=resp.trust_score,
@@ -274,6 +294,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 mismatched_fields=resp.mismatched_fields,
                 ambiguity_flags=resp.ambiguity_flags,
             )
+            resp.event_id = ev["id"]
             return JSONResponse(status_code=422, content=_serialize_resp(resp))
 
         # 4. Masked Drift Observer (OpenRouter on masked tokens ONLY — never receives source_text)
@@ -285,6 +306,7 @@ async def proxy_sync(request: ProxySyncRequest):
             steps = ["FREEZE", "ROLLBACK_PRE_COMMIT", "RE_ANCHOR", "AWAIT_RETRY"]
             drift_score = min(trust_score, 25)
             resp = ProxySyncResponse(
+                record_ref=record_ref,
                 status="DRIFT_DETECTED",
                 checks_passed=checks_passed,
                 recovery_steps=steps,
@@ -306,7 +328,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 source_notes=source_result["notes"],
                 latency_ms=latency_ms,
             )
-            state.record_event(
+            ev = state.record_event(
                 agent_id=request.agent_id,
                 status=resp.status,
                 raw_payload=raw_payload,
@@ -316,6 +338,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 latency_ms=latency_ms,
                 recovery_steps=steps,
                 drift_mode=resp.drift_mode,
+                record_ref=record_ref,
                 detected_columns=resp.detected_columns,
                 extra_columns=result["extra_columns"],
                 trust_score=resp.trust_score,
@@ -324,20 +347,38 @@ async def proxy_sync(request: ProxySyncRequest):
                 mismatched_fields=resp.mismatched_fields,
                 ambiguity_flags=resp.ambiguity_flags,
             )
+            resp.event_id = ev["id"]
             return JSONResponse(status_code=422, content=_serialize_resp(resp))
 
-        # 5. Hold ambiguous records for Human Review OR Commit (Option A / Option B)
+        # 5. Park ONLY this ambiguous record for Human Review OR Commit immediately (non-blocking)
         checks_passed.append("drift_clear")
+        review_forwarded = False
+        can_resolve = False
 
         if review_flag == "NEEDS_REVIEW":
             final_status = "NEEDS_REVIEW"
-            recovery_steps = ["FLAGGED_NEEDS_REVIEW"]
+            can_resolve = True
+            recovery_steps = ["FLAGGED_NEEDS_REVIEW", "PIPELINE_NON_BLOCKING"]
             if any(f.startswith("ambiguous_date:") for f in combined_ambiguity_flags):
                 recovery_steps.insert(0, "AMBIGUOUS_DATE_GUARD")
+
+            review_res = await forward_to_review_webhook(
+                review_webhook=review_webhook,
+                agent_id=request.agent_id,
+                root_goal=request.root_goal,
+                cleaned_payload=cleaned_payload,
+                ambiguity_flags=combined_ambiguity_flags,
+                record_ref=record_ref,
+                event_id=state.total_actions + 1,
+            )
+            review_forwarded = review_res["forwarded"]
+            if review_forwarded:
+                recovery_steps.append("SENT_TO_REVIEW_WEBHOOK")
+
             forward_res = {
                 "forwarded": False,
                 "status_code": None,
-                "detail": "Held for human review (NEEDS_REVIEW); not auto-forwarded.",
+                "detail": review_res["detail"],
             }
         else:
             final_status = result["status"]
@@ -347,6 +388,8 @@ async def proxy_sync(request: ProxySyncRequest):
                     agent_id=request.agent_id,
                     root_goal=request.root_goal,
                     cleaned_payload=cleaned_payload,
+                    record_ref=record_ref,
+                    event_id=state.total_actions + 1,
                 )
             else:
                 forward_res = {
@@ -364,7 +407,44 @@ async def proxy_sync(request: ProxySyncRequest):
                     state.mark_domain_seen(email_clean.split("@")[-1])
 
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        ev = state.record_event(
+            agent_id=request.agent_id,
+            status=final_status,
+            raw_payload=raw_payload,
+            cleaned_payload=cleaned_payload,
+            error_caught=None,
+            re_anchor_instruction=None,
+            latency_ms=latency_ms,
+            recovery_steps=recovery_steps,
+            drift_mode=drift_result["mode"],
+            forwarded=forward_res["forwarded"],
+            forward_status_code=forward_res["status_code"],
+            forward_detail=forward_res["detail"],
+            review_forwarded=review_forwarded,
+            record_ref=record_ref,
+            can_resolve=can_resolve,
+            detected_columns=result["detected_columns"],
+            extra_columns=result["extra_columns"],
+            trust_score=trust_score,
+            review_flag=review_flag,
+            source_check=source_result["source_check"],
+            mismatched_fields=source_result["mismatched_fields"],
+            ambiguity_flags=combined_ambiguity_flags,
+        )
+
+        if can_resolve:
+            state.store_pending_review(
+                event_id=ev["id"],
+                agent_id=request.agent_id,
+                root_goal=request.root_goal,
+                destination_webhook=dest_webhook,
+                record_ref=record_ref,
+                cleaned_payload=cleaned_payload,
+            )
+
         resp = ProxySyncResponse(
+            event_id=ev["id"],
+            record_ref=record_ref,
             status=final_status,
             checks_passed=checks_passed,
             recovery_steps=recovery_steps,
@@ -376,6 +456,7 @@ async def proxy_sync(request: ProxySyncRequest):
             forwarded=forward_res["forwarded"],
             forward_status_code=forward_res["status_code"],
             forward_detail=forward_res["detail"],
+            review_forwarded=review_forwarded,
             trust_score=trust_score,
             review_flag=review_flag,
             source_check=source_result["source_check"],
@@ -383,26 +464,6 @@ async def proxy_sync(request: ProxySyncRequest):
             ambiguity_flags=combined_ambiguity_flags,
             source_notes=source_result["notes"],
             latency_ms=latency_ms,
-        )
-        state.record_event(
-            agent_id=request.agent_id,
-            status=resp.status,
-            raw_payload=raw_payload,
-            cleaned_payload=cleaned_payload,
-            error_caught=None,
-            re_anchor_instruction=None,
-            latency_ms=latency_ms,
-            recovery_steps=resp.recovery_steps,
-            drift_mode=resp.drift_mode,
-            forwarded=resp.forwarded,
-            forward_status_code=resp.forward_status_code,
-            detected_columns=resp.detected_columns,
-            extra_columns=result["extra_columns"],
-            trust_score=resp.trust_score,
-            review_flag=resp.review_flag,
-            source_check=resp.source_check,
-            mismatched_fields=resp.mismatched_fields,
-            ambiguity_flags=resp.ambiguity_flags,
         )
         return JSONResponse(status_code=200, content=_serialize_resp(resp))
     finally:
@@ -420,6 +481,95 @@ def get_kpis():
 @app.get("/v1/control/events")
 def get_events():
     return {"events": list(state.events)}
+
+
+@app.post("/v1/control/events/{event_id}/resolve")
+async def resolve_review_event(event_id: int, req: ResolveReviewRequest):
+    pending = state.get_pending_review(event_id)
+    ev = state.get_event(event_id)
+    if not pending or not ev or not ev.get("can_resolve"):
+        return JSONResponse(
+            status_code=404,
+            content={"error": "Pending review event not found or already resolved."},
+        )
+
+    if req.action == "reject":
+        state.pop_pending_review(event_id)
+        steps = list(ev.get("recovery_steps") or [])
+        steps.append("HUMAN_CANCELLED")
+        updated = state.update_event(
+            event_id,
+            {
+                "status": "REJECTED_BY_HUMAN",
+                "review_flag": "REJECTED",
+                "can_resolve": False,
+                "forwarded": False,
+                "forward_status_code": None,
+                "forward_detail": "Cancelled by human reviewer; CRM write aborted and RAM flushed.",
+                "recovery_steps": steps,
+            },
+        )
+        return {"event": updated}
+
+    # Approve & Resume into the original slot / destination_webhook
+    if state.frozen_all:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Global FREEZE ALL switch is active. Resume agents before approving."},
+        )
+
+    final_payload = dict(pending["cleaned_payload"])
+    if req.updated_payload:
+        for k, v in req.updated_payload.items():
+            final_payload[k] = v.strip() if isinstance(v, str) else v
+
+    dest_webhook = pending.get("destination_webhook")
+    record_ref = pending.get("record_ref")
+
+    if dest_webhook:
+        forward_res = await forward_to_destination(
+            destination_webhook=dest_webhook,
+            agent_id=pending["agent_id"],
+            root_goal=pending["root_goal"],
+            cleaned_payload=final_payload,
+            record_ref=record_ref,
+            event_id=event_id,
+        )
+    else:
+        forward_res = {
+            "forwarded": False,
+            "status_code": None,
+            "detail": "Approved by human reviewer (no destination_webhook configured).",
+        }
+
+    if isinstance(final_payload.get("email"), str) and final_payload["email"].strip():
+        email_clean = final_payload["email"].strip().lower()
+        state.mark_email_seen(email_clean)
+        if "@" in email_clean:
+            state.mark_domain_seen(email_clean.split("@")[-1])
+
+    state.pop_pending_review(event_id)
+    steps = list(ev.get("recovery_steps") or [])
+    steps.append("HUMAN_APPROVED_RESUMED")
+    if forward_res["forwarded"]:
+        steps.append("COMMIT_FORWARDED")
+
+    updated = state.update_event(
+        event_id,
+        {
+            "status": "APPROVED_BY_HUMAN",
+            "review_flag": "CLEAN",
+            "can_resolve": False,
+            "cleaned_payload": final_payload,
+            "ambiguity_flags": [],
+            "trust_score": 100,
+            "forwarded": forward_res["forwarded"],
+            "forward_status_code": forward_res["status_code"],
+            "forward_detail": forward_res["detail"],
+            "recovery_steps": steps,
+        },
+    )
+    return {"event": updated}
 
 
 @app.get("/v1/control/rules")

@@ -18,6 +18,7 @@ interface Kpis {
 
 interface ControlEvent {
   id: number;
+  record_ref?: string | null;
   timestamp: string;
   agent_id: string;
   status: string;
@@ -31,6 +32,9 @@ interface ControlEvent {
   drift_mode?: string | null;
   forwarded?: boolean;
   forward_status_code?: number | null;
+  forward_detail?: string | null;
+  review_forwarded?: boolean;
+  can_resolve?: boolean;
   trust_score?: number | null;
   review_flag?: string | null;
   source_check?: string | null;
@@ -101,6 +105,7 @@ function getRuleDisplay(ruleKey: string) {
 function getStatusBadgeClass(status: string, isDark: boolean): string {
   switch (status) {
     case "PASSED":
+    case "APPROVED_BY_HUMAN":
       return isDark
         ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
         : "bg-emerald-50 text-emerald-700 border-emerald-200";
@@ -113,6 +118,7 @@ function getStatusBadgeClass(status: string, isDark: boolean): string {
         ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
         : "bg-amber-50 text-amber-700 border-amber-200";
     case "SOURCE_MISMATCH":
+    case "REJECTED_BY_HUMAN":
       return isDark
         ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
         : "bg-rose-50 text-rose-700 border-rose-200";
@@ -213,6 +219,7 @@ export default function ControlRoomPage() {
   const [busyRule, setBusyRule] = useState<string | null>(null);
   const [busyFreeze, setBusyFreeze] = useState<boolean>(false);
   const [busySim, setBusySim] = useState<string | null>(null);
+  const [busyResolve, setBusyResolve] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const toggleTheme = () => {
@@ -307,10 +314,50 @@ export default function ControlRoomPage() {
     }
   };
 
+  const handleResolveReview = async (
+    eventId: number,
+    action: "approve" | "reject",
+    updatedPayload?: Record<string, unknown>
+  ) => {
+    setBusyResolve(true);
+    try {
+      const res = await fetch(
+        `${API_BASE}/v1/control/events/${eventId}/resolve`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            updated_payload: updatedPayload,
+          }),
+        }
+      );
+      const data: { event?: ControlEvent; error?: string } = await res.json();
+      if (!res.ok) {
+        showToast(data.error || "Could not resolve review event.");
+        return;
+      }
+      if (data.event) {
+        setModalEvent(data.event);
+      }
+      showToast(
+        action === "approve"
+          ? `Event #${eventId} approved & resumed!`
+          : `Event #${eventId} cancelled — CRM write aborted.`
+      );
+      await fetchDashboard();
+    } catch {
+      showToast("Could not reach backend to resolve this review.");
+    } finally {
+      setBusyResolve(false);
+    }
+  };
+
   const runSimulation = async (
     simId: string,
     payload: Record<string, unknown>,
-    sourceText?: string
+    sourceText?: string,
+    recordRef?: string
   ) => {
     setBusySim(simId);
     try {
@@ -321,6 +368,9 @@ export default function ControlRoomPage() {
       };
       if (sourceText !== undefined) {
         body.source_text = sourceText;
+      }
+      if (recordRef) {
+        body.record_ref = recordRef;
       }
 
       const res = await fetch(`${API_BASE}/v1/proxy/sync`, {
@@ -695,7 +745,8 @@ export default function ControlRoomPage() {
                       phone: "9981274620",
                       budget_inr: 50000,
                     },
-                    `Hi amit@gammait-${tag}.in, I am Neha Joshi from GammaIT (${email}, 9981274620). The old quote was 20k; the revised budget is 50k.`
+                    `Hi amit@gammait-${tag}.in, I am Neha Joshi from GammaIT (${email}, 9981274620). The old quote was 20k; the revised budget is 50k.`,
+                    `row_${kpis.total_actions + 1}`
                   );
                 }}
                 className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
@@ -752,12 +803,17 @@ export default function ControlRoomPage() {
                 disabled={!backendOnline || busySim !== null}
                 onClick={() => {
                   const tag = randomTag();
-                  runSimulation("clean4", {
-                    full_name: "Amit Patel",
-                    email: `amit@vertex-${tag}.in`,
-                    company: "Vertex Systems",
-                    phone: "+919826044718",
-                  });
+                  runSimulation(
+                    "clean4",
+                    {
+                      full_name: "Amit Patel",
+                      email: `amit@vertex-${tag}.in`,
+                      company: "Vertex Systems",
+                      phone: "+919826044718",
+                    },
+                    undefined,
+                    `row_${kpis.total_actions + 1}`
+                  );
                 }}
                 className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
                   isDark
@@ -858,14 +914,19 @@ export default function ControlRoomPage() {
                 disabled={!backendOnline || busySim !== null}
                 onClick={() => {
                   const tag = randomTag();
-                  runSimulation("ambig_date", {
-                    full_name: "Arjun Mehta",
-                    email: `arjun@docflow-${tag}.in`,
-                    company: "DocFlow Systems",
-                    phone: "+919826055123",
-                    expiry_date: "03/04/25",
-                    renewal_date: "25/04/25",
-                  });
+                  runSimulation(
+                    "ambig_date",
+                    {
+                      full_name: "Arjun Mehta",
+                      email: `arjun@docflow-${tag}.in`,
+                      company: "DocFlow Systems",
+                      phone: "+919826055123",
+                      expiry_date: "03/04/25",
+                      renewal_date: "25/04/25",
+                    },
+                    undefined,
+                    `row_${kpis.total_actions + 1}`
+                  );
                 }}
                 className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
                   isDark
@@ -913,6 +974,8 @@ export default function ControlRoomPage() {
                 >
                   {events.map((ev) => {
                     const isSelected = selectedEvent?.id === ev.id;
+                    const needsHumanAction =
+                      ev.status === "NEEDS_REVIEW" && ev.can_resolve !== false;
                     const hasExtra =
                       Array.isArray(ev.extra_columns) &&
                       ev.extra_columns.length > 0;
@@ -955,6 +1018,17 @@ export default function ControlRoomPage() {
                                 ? new Date(ev.timestamp).toLocaleTimeString()
                                 : ev.timestamp}
                             </span>
+                            {ev.record_ref && (
+                              <span
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                  isDark
+                                    ? "bg-sky-500/15 text-sky-300"
+                                    : "bg-sky-50 text-sky-700"
+                                }`}
+                              >
+                                {ev.record_ref}
+                              </span>
+                            )}
                             <span
                               className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${getStatusBadgeClass(
                                 ev.status,
@@ -1021,12 +1095,14 @@ export default function ControlRoomPage() {
                                 setModalEvent(ev);
                               }}
                               className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
-                                isDark
+                                needsHumanAction
+                                  ? "border-amber-500 bg-amber-500 text-white hover:bg-amber-600"
+                                  : isDark
                                   ? "border-slate-700 bg-slate-900 text-slate-200 hover:border-sky-500/60 hover:text-sky-300"
                                   : "border-slate-200 bg-white text-slate-700 hover:border-sky-400 hover:text-sky-700"
                               }`}
                             >
-                              Diff Modal
+                              {needsHumanAction ? "Review / Fix" : "Diff Modal"}
                             </button>
                           </div>
                         </div>
@@ -1078,6 +1154,17 @@ export default function ControlRoomPage() {
                       <h3 className={`text-sm font-semibold ${titleCls}`}>
                         Event #{selectedEvent.id} — Before vs After Details
                       </h3>
+                      {selectedEvent.record_ref && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+                            isDark
+                              ? "bg-sky-500/15 text-sky-300"
+                              : "bg-sky-50 text-sky-700"
+                          }`}
+                        >
+                          {selectedEvent.record_ref}
+                        </span>
+                      )}
                       {typeof selectedEvent.trust_score === "number" && (
                         <span
                           className={`rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${getTrustBadgeClass(
@@ -1131,12 +1218,18 @@ export default function ControlRoomPage() {
                     type="button"
                     onClick={() => setModalEvent(selectedEvent)}
                     className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                      isDark
+                      selectedEvent.status === "NEEDS_REVIEW" &&
+                      selectedEvent.can_resolve !== false
+                        ? "border-amber-500 bg-amber-500 text-white hover:bg-amber-600"
+                        : isDark
                         ? "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
                         : "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
                     }`}
                   >
-                    Open Red/Green Diff Modal
+                    {selectedEvent.status === "NEEDS_REVIEW" &&
+                    selectedEvent.can_resolve !== false
+                      ? "Review & Approve / Cancel"
+                      : "Open Red/Green Diff Modal"}
                   </button>
                 </div>
 
@@ -1381,11 +1474,13 @@ export default function ControlRoomPage() {
         </div>
       </div>
 
-      {/* Side-by-Side Red/Green Diff Modal */}
+      {/* Side-by-Side Red/Green Diff Modal with Human Review Controls */}
       <DiffModal
         event={modalEvent}
         onClose={() => setModalEvent(null)}
         isDark={isDark}
+        onResolve={handleResolveReview}
+        resolving={busyResolve}
       />
     </div>
   );

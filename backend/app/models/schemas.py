@@ -16,11 +16,15 @@ class ProxySyncRequest(BaseModel):
     agent_id: str = Field(..., min_length=1)
     root_goal: str = Field(..., min_length=1)
     destination_webhook: str | None = None
+    review_webhook: str | None = None
+    record_ref: str | None = None
     source_text: str | None = None
     payload: LeadPayload
 
 
 class ProxySyncResponse(BaseModel):
+    event_id: int | None = None
+    record_ref: str | None = None
     status: Literal[
         "PASSED",
         "AUTO_FIXED_AND_PASSED",
@@ -30,6 +34,8 @@ class ProxySyncResponse(BaseModel):
         "DRIFT_DETECTED",
         "SOURCE_MISMATCH",
         "NEEDS_REVIEW",
+        "APPROVED_BY_HUMAN",
+        "REJECTED_BY_HUMAN",
         "FROZEN",
     ]
     checks_passed: list[str] = Field(default_factory=list)
@@ -44,6 +50,7 @@ class ProxySyncResponse(BaseModel):
     forwarded: bool = False
     forward_status_code: int | None = None
     forward_detail: str | None = None
+    review_forwarded: bool = False
     trust_score: int | None = None
     review_flag: str | None = None
     source_check: str | None = None

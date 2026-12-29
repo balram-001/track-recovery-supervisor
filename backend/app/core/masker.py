@@ -3,6 +3,7 @@ from typing import Any
 
 EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 PHONE_RE = re.compile(r"\+?\d[\d\s\-()]{6,}\d")
+ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 
 BASE_KEYS = {"full_name", "email", "company", "phone", "website"}
@@ -39,7 +40,10 @@ SENSITIVE_KEY_HINTS = (
 
 def _redact_inline_pii(text: str) -> str:
     text = EMAIL_RE.sub("[EMAIL_REDACTED]", text)
-    text = PHONE_RE.sub("[PHONE_REDACTED]", text)
+    text = PHONE_RE.sub(
+        lambda m: m.group(0) if ISO_DATE_RE.fullmatch(m.group(0)) else "[PHONE_REDACTED]",
+        text,
+    )
     return text
 
 
