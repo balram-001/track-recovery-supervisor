@@ -201,6 +201,12 @@ def inspect_date_value(
         day, month = p1, p2
     elif hint in ("MDY", "MM/DD/YYYY", "MM/DD/YY", "MM-DD-YYYY", "MM-DD-YY"):
         month, day = p1, p2
+    elif hint in ("YMD", "YY/MM/DD", "YYYY/MM/DD", "YY-MM-DD", "YYYY-MM-DD"):
+        try:
+            iso_date = date(full_year, p2, p1).isoformat()
+        except ValueError:
+            return trimmed, None, None
+        return iso_date, f"{key}_iso_normalized", None    
     elif 1 <= p1 <= 12 and 1 <= p2 <= 12:
         if p1 == p2:
             month, day = p1, p2
