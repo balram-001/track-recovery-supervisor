@@ -17,6 +17,7 @@ class ProxySyncRequest(BaseModel):
     root_goal: str = Field(..., min_length=1)
     destination_webhook: str | None = None
     review_webhook: str | None = None
+    lookup_webhook: str | None = None
     record_ref: str | None = None
     source_text: str | None = None
     payload: LeadPayload
@@ -25,6 +26,8 @@ class ProxySyncRequest(BaseModel):
 class ProxySyncResponse(BaseModel):
     event_id: int | None = None
     record_ref: str | None = None
+    idempotency_key: str | None = None
+    commit_outcome: str | None = None
     status: Literal[
         "PASSED",
         "AUTO_FIXED_AND_PASSED",
@@ -37,6 +40,11 @@ class ProxySyncResponse(BaseModel):
         "APPROVED_BY_HUMAN",
         "REJECTED_BY_HUMAN",
         "FROZEN",
+        "ALREADY_COMMITTED",
+        "CONFIRMED_ALREADY_COMMITTED",
+        "TIMEOUT_UNKNOWN",
+        "IN_FLIGHT",
+        "DESTINATION_FAILED",
     ]
     checks_passed: list[str] = Field(default_factory=list)
     recovery_steps: list[str] = Field(default_factory=list)

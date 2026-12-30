@@ -35,17 +35,23 @@ class EphemeralState:
         self.pending_reviews: dict[int, dict[str, Any]] = {}
 
         # RAM-only idempotency / commit outcome tracker:
-        # {idem_key: {"status": "IN_FLIGHT"|"COMMITTED"|"TIMEOUT_UNKNOWN", "ts": float, "record_ref": str|None, "event_id": int|None}}
+        # {idem_key: {"status": "IN_FLIGHT"|"COMMITTED"|"TIMEOUT_UNKNOWN", "ts": float, ...}}
         self._commit_outcomes: dict[str, dict[str, Any]] = {}
 
-        # KPI metrics
+        # KPI metrics & monotonic event ID counter (prevents concurrent ID collisions)
         self.total_actions: int = 0
+        self._next_event_id: int = 1
         self.clean_pass: int = 0
         self.caught_and_fixed: int = 0
         self.total_latency_ms: float = 0.0
 
         # Recent events for Control Room live feed (RAM-only, max 100)
         self.events: deque[dict[str, Any]] = deque(maxlen=100)
+
+    def allocate_event_id(self) -> int:
+        eid = self._next_event_id
+        self._next_event_id += 1
+        return eid
 
     def _purge_expired_map(self, store: dict[str, float]) -> None:
         now = time.time()
@@ -66,13 +72,12 @@ class EphemeralState:
     def build_idempotency_key(
         self,
         agent_id: str,
-        payload: dict[str, Any],
+        fingerprint: str,
         record_ref: str | None = None,
-        fingerprint: str | None = None,
     ) -> str:
         if record_ref and record_ref.strip():
             return f"{agent_id}:ref:{record_ref.strip()}"
-        return f"{agent_id}:fp:{fingerprint or ''}:{sorted(payload.items())}"
+        return f"{agent_id}:fp:{fingerprint}"
 
     def get_commit_outcome(self, idem_key: str) -> dict[str, Any] | None:
         self._purge_expired_commits()
@@ -84,6 +89,8 @@ class EphemeralState:
         status: str,
         record_ref: str | None = None,
         event_id: int | None = None,
+        detail: str | None = None,
+        lookup_webhook: str | None = None,
     ) -> None:
         self._purge_expired_commits()
         self._commit_outcomes[idem_key] = {
@@ -91,7 +98,12 @@ class EphemeralState:
             "ts": time.time(),
             "record_ref": record_ref,
             "event_id": event_id,
+            "detail": detail,
+            "lookup_webhook": lookup_webhook,
         }
+
+    def clear_commit_outcome(self, idem_key: str) -> None:
+        self._commit_outcomes.pop(idem_key, None)
 
     def get_active_emails(self) -> set[str]:
         self._purge_expired_map(self._seen_emails)
@@ -129,12 +141,18 @@ class EphemeralState:
         destination_webhook: str | None,
         record_ref: str | None,
         cleaned_payload: dict[str, Any],
+        idem_key: str | None = None,
+        lookup_webhook: str | None = None,
+        review_type: str = "ambiguity",
     ) -> None:
         self.pending_reviews[event_id] = {
             "agent_id": agent_id,
             "root_goal": root_goal,
             "destination_webhook": destination_webhook,
+            "lookup_webhook": lookup_webhook,
             "record_ref": record_ref,
+            "idem_key": idem_key,
+            "review_type": review_type,
             "cleaned_payload": dict(cleaned_payload),
         }
 
@@ -181,9 +199,17 @@ class EphemeralState:
         source_check: str | None = None,
         mismatched_fields: list[dict[str, str]] | None = None,
         ambiguity_flags: list[str] | None = None,
+        event_id: int | None = None,
     ) -> dict[str, Any]:
         self.total_actions += 1
         self.total_latency_ms += latency_ms
+
+        if event_id is not None:
+            eid = event_id
+            if self._next_event_id <= eid:
+                self._next_event_id = eid + 1
+        else:
+            eid = self.allocate_event_id()
 
         if status == "PASSED":
             self.clean_pass += 1
@@ -195,12 +221,16 @@ class EphemeralState:
             "DRIFT_DETECTED",
             "SOURCE_MISMATCH",
             "NEEDS_REVIEW",
+            "ALREADY_COMMITTED",
+            "CONFIRMED_ALREADY_COMMITTED",
             "TIMEOUT_UNKNOWN",
+            "IN_FLIGHT",
+            "DESTINATION_FAILED",
         ):
             self.caught_and_fixed += 1
 
         event = {
-            "id": self.total_actions,
+            "id": eid,
             "record_ref": record_ref,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "agent_id": agent_id,
@@ -229,9 +259,9 @@ class EphemeralState:
 
         # Keep pending_reviews aligned with the bounded RAM event deque
         active_ids = {ev["id"] for ev in self.events}
-        stale_ids = [eid for eid in self.pending_reviews if eid not in active_ids]
-        for eid in stale_ids:
-            self.pending_reviews.pop(eid, None)
+        stale_ids = [pid for pid in self.pending_reviews if pid not in active_ids]
+        for pid in stale_ids:
+            self.pending_reviews.pop(pid, None)
 
         return event
 

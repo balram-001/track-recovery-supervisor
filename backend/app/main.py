@@ -8,7 +8,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.core.drift import observe_drift
-from app.core.forwarder import forward_to_destination, forward_to_review_webhook
+from app.core.forwarder import (
+    forward_to_destination,
+    forward_to_review_webhook,
+    lookup_destination_record,
+)
 from app.core.masker import mask_payload
 from app.core.state import state
 from app.models.schemas import ProxySyncRequest, ProxySyncResponse
@@ -50,7 +54,7 @@ class FreezeRequest(BaseModel):
 
 
 class ResolveReviewRequest(BaseModel):
-    action: Literal["approve", "reject"]
+    action: Literal["approve", "reject", "confirm_committed", "allow_retry"]
     updated_payload: dict[str, Any] | None = None
 
 
@@ -59,6 +63,178 @@ def _serialize_resp(resp: ProxySyncResponse) -> dict:
     if not data.get("extra_columns"):
         data.pop("extra_columns", None)
     return data
+
+
+def _mark_lead_seen(payload: dict[str, Any]) -> None:
+    email_raw = payload.get("email")
+    if isinstance(email_raw, str) and email_raw.strip():
+        email_clean = email_raw.strip().lower()
+        state.mark_email_seen(email_clean)
+        if "@" in email_clean:
+            state.mark_domain_seen(email_clean.split("@")[-1])
+
+
+def _respond_for_prior_outcome(
+    *,
+    prior_outcome: dict[str, Any],
+    idem_key: str,
+    request: ProxySyncRequest,
+    raw_payload: dict[str, Any],
+    masked_payload: dict[str, Any],
+    record_ref: str | None,
+    dest_webhook: str | None,
+    lookup_webhook: str | None,
+    detected_columns: list[str],
+    extra_columns: list[str],
+    start_time: float,
+    lookup_detail: str | None = None,
+) -> JSONResponse:
+    outcome_status = prior_outcome.get("status")
+    latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+
+    if outcome_status == "COMMITTED":
+        steps = ["IDEMPOTENCY_HIT", "SKIP_DUPLICATE_COMMIT"]
+        resp = ProxySyncResponse(
+            record_ref=record_ref,
+            idempotency_key=idem_key,
+            commit_outcome="COMMITTED",
+            status="ALREADY_COMMITTED",
+            recovery_steps=steps,
+            error_caught="Duplicate retry after an already-committed write.",
+            re_anchor_instruction=(
+                f"First write for key '{idem_key}' already succeeded "
+                f"(event #{prior_outcome.get('event_id')}). Do not re-insert; use existing record."
+            ),
+            detected_columns=detected_columns,
+            extra_columns=extra_columns or None,
+            cleaned_payload=raw_payload,
+            pii_masked_payload=masked_payload,
+            trust_score=100,
+            review_flag="CLEAN",
+            source_check="SKIPPED",
+            forwarded=False,
+            forward_detail="Skipped duplicate destination write; prior commit already recorded in RAM.",
+            latency_ms=latency_ms,
+        )
+        ev = state.record_event(
+            agent_id=request.agent_id,
+            status=resp.status,
+            raw_payload=raw_payload,
+            cleaned_payload=raw_payload,
+            error_caught=resp.error_caught,
+            re_anchor_instruction=resp.re_anchor_instruction,
+            latency_ms=latency_ms,
+            recovery_steps=steps,
+            record_ref=record_ref,
+            detected_columns=detected_columns,
+            extra_columns=extra_columns,
+            trust_score=resp.trust_score,
+            review_flag=resp.review_flag,
+            source_check=resp.source_check,
+        )
+        resp.event_id = ev["id"]
+        return JSONResponse(status_code=200, content=_serialize_resp(resp))
+
+    if outcome_status == "IN_FLIGHT":
+        steps = ["IDEMPOTENCY_LOCK", "CONCURRENT_RETRY_BLOCKED"]
+        resp = ProxySyncResponse(
+            record_ref=record_ref,
+            idempotency_key=idem_key,
+            commit_outcome="IN_FLIGHT",
+            status="IN_FLIGHT",
+            recovery_steps=steps,
+            error_caught="A write with this idempotency key is currently in flight.",
+            re_anchor_instruction=(
+                "Wait for the active write to complete before retrying so parallel duplicates are not sent."
+            ),
+            detected_columns=detected_columns,
+            extra_columns=extra_columns or None,
+            cleaned_payload=raw_payload,
+            pii_masked_payload=masked_payload,
+            trust_score=50,
+            review_flag="HOLD",
+            source_check="SKIPPED",
+            forwarded=False,
+            forward_detail="Blocked concurrent duplicate while initial destination request is in flight.",
+            latency_ms=latency_ms,
+        )
+        ev = state.record_event(
+            agent_id=request.agent_id,
+            status=resp.status,
+            raw_payload=raw_payload,
+            cleaned_payload=raw_payload,
+            error_caught=resp.error_caught,
+            re_anchor_instruction=resp.re_anchor_instruction,
+            latency_ms=latency_ms,
+            recovery_steps=steps,
+            record_ref=record_ref,
+            detected_columns=detected_columns,
+            extra_columns=extra_columns,
+            trust_score=resp.trust_score,
+            review_flag=resp.review_flag,
+            source_check=resp.source_check,
+        )
+        resp.event_id = ev["id"]
+        return JSONResponse(status_code=409, content=_serialize_resp(resp))
+
+    # TIMEOUT_UNKNOWN: block blind retry and park for human/lookup reconciliation
+    steps = ["TIMEOUT_OUTCOME_UNKNOWN", "HOLD_FOR_VERIFICATION"]
+    detail_msg = lookup_detail or (
+        "Blocked blind retry because prior write timed out without confirmed response."
+    )
+    resp = ProxySyncResponse(
+        record_ref=record_ref,
+        idempotency_key=idem_key,
+        commit_outcome="TIMEOUT_UNKNOWN",
+        status="TIMEOUT_UNKNOWN",
+        recovery_steps=steps,
+        error_caught="Previous destination call timed out; first write outcome is unconfirmed.",
+        re_anchor_instruction=(
+            "Check destination CRM/Sheet for this record (or configure lookup_webhook), "
+            "then resolve via confirm_committed or allow_retry."
+        ),
+        detected_columns=detected_columns,
+        extra_columns=extra_columns or None,
+        cleaned_payload=raw_payload,
+        pii_masked_payload=masked_payload,
+        trust_score=40,
+        review_flag="NEEDS_REVIEW",
+        source_check="SKIPPED",
+        forwarded=False,
+        forward_detail=detail_msg,
+        latency_ms=latency_ms,
+    )
+    ev = state.record_event(
+        agent_id=request.agent_id,
+        status=resp.status,
+        raw_payload=raw_payload,
+        cleaned_payload=raw_payload,
+        error_caught=resp.error_caught,
+        re_anchor_instruction=resp.re_anchor_instruction,
+        latency_ms=latency_ms,
+        recovery_steps=steps,
+        record_ref=record_ref,
+        can_resolve=True,
+        detected_columns=detected_columns,
+        extra_columns=extra_columns,
+        trust_score=resp.trust_score,
+        review_flag=resp.review_flag,
+        source_check=resp.source_check,
+        forward_detail=detail_msg,
+    )
+    state.store_pending_review(
+        event_id=ev["id"],
+        agent_id=request.agent_id,
+        root_goal=request.root_goal,
+        destination_webhook=dest_webhook,
+        lookup_webhook=lookup_webhook,
+        record_ref=record_ref,
+        cleaned_payload=raw_payload,
+        idem_key=idem_key,
+        review_type="timeout_reconciliation",
+    )
+    resp.event_id = ev["id"]
+    return JSONResponse(status_code=409, content=_serialize_resp(resp))
 
 
 @app.get("/health")
@@ -73,12 +249,14 @@ async def proxy_sync(request: ProxySyncRequest):
     detected_columns = list(raw_payload.keys())
     extra_columns = [k for k in detected_columns if k not in BASE_FIELDS]
     token_map: dict[str, str] = {}
+    extra_checks: list[str] = []
 
     # Hold raw source_text strictly in a local RAM reference and drop from request object
     source_text = request.source_text
     request.source_text = None
     dest_webhook = (request.destination_webhook or "").strip() or None
     review_webhook = (request.review_webhook or "").strip() or None
+    lookup_webhook = (request.lookup_webhook or "").strip() or None
     record_ref = (request.record_ref or "").strip() or None
 
     try:
@@ -121,98 +299,115 @@ async def proxy_sync(request: ProxySyncRequest):
         # 1. Local PII Masker (RAM-only, includes dynamic columns)
         masked_payload, token_map = mask_payload(raw_payload)
 
-        # 1B. Idempotency & Timeout Outcome Check (RAM-only)
+        # 1B. Idempotency, In-Flight & Timeout Reconciliation Check (RAM-only)
         fingerprint = compute_normalized_loop_hash(raw_payload, agent_id=request.agent_id)
         idem_key = state.build_idempotency_key(
             agent_id=request.agent_id,
-            payload=raw_payload,
-            record_ref=record_ref,
             fingerprint=fingerprint,
+            record_ref=record_ref,
         )
         prior_outcome = state.get_commit_outcome(idem_key)
-        if prior_outcome and prior_outcome.get("status") == "COMMITTED":
-            latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            steps = ["IDEMPOTENCY_HIT", "SKIP_DUPLICATE_COMMIT"]
-            resp = ProxySyncResponse(
-                record_ref=record_ref,
-                status="ALREADY_COMMITTED",
-                recovery_steps=steps,
-                error_caught="Duplicate retry after an already-committed write.",
-                re_anchor_instruction=(
-                    f"First write for key '{idem_key}' already succeeded "
-                    f"(event #{prior_outcome.get('event_id')}). Do not re-insert; use existing record."
-                ),
-                detected_columns=detected_columns,
-                extra_columns=extra_columns or None,
-                cleaned_payload=raw_payload,
-                pii_masked_payload=masked_payload,
-                trust_score=100,
-                review_flag="CLEAN",
-                source_check="SKIPPED",
-                forwarded=False,
-                forward_detail="Skipped duplicate destination write; prior commit already recorded in RAM.",
-                latency_ms=latency_ms,
-            )
-            ev = state.record_event(
-                agent_id=request.agent_id,
-                status=resp.status,
-                raw_payload=raw_payload,
-                cleaned_payload=raw_payload,
-                error_caught=resp.error_caught,
-                re_anchor_instruction=resp.re_anchor_instruction,
-                latency_ms=latency_ms,
-                recovery_steps=steps,
-                record_ref=record_ref,
-                detected_columns=detected_columns,
-                extra_columns=extra_columns,
-                trust_score=resp.trust_score,
-                review_flag=resp.review_flag,
-                source_check=resp.source_check,
-            )
-            resp.event_id = ev["id"]
-            return JSONResponse(status_code=200, content=_serialize_resp(resp))
+        if prior_outcome:
+            p_status = prior_outcome.get("status")
+            if p_status in ("COMMITTED", "IN_FLIGHT"):
+                return _respond_for_prior_outcome(
+                    prior_outcome=prior_outcome,
+                    idem_key=idem_key,
+                    request=request,
+                    raw_payload=raw_payload,
+                    masked_payload=masked_payload,
+                    record_ref=record_ref,
+                    dest_webhook=dest_webhook,
+                    lookup_webhook=lookup_webhook,
+                    detected_columns=detected_columns,
+                    extra_columns=extra_columns,
+                    start_time=start_time,
+                )
 
-        if prior_outcome and prior_outcome.get("status") == "TIMEOUT_UNKNOWN":
-            latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
-            steps = ["TIMEOUT_OUTCOME_UNKNOWN", "HOLD_FOR_VERIFICATION"]
-            resp = ProxySyncResponse(
-                record_ref=record_ref,
-                status="TIMEOUT_UNKNOWN",
-                recovery_steps=steps,
-                error_caught="Previous destination call timed out; first write outcome is unconfirmed.",
-                re_anchor_instruction=(
-                    "Verify destination CRM/Sheet for this record before retrying blind insert "
-                    "(or escalate to human verification)."
-                ),
-                detected_columns=detected_columns,
-                extra_columns=extra_columns or None,
-                cleaned_payload=raw_payload,
-                pii_masked_payload=masked_payload,
-                trust_score=40,
-                review_flag="NEEDS_REVIEW",
-                source_check="SKIPPED",
-                forwarded=False,
-                forward_detail="Blocked blind retry because prior write timed out without confirmed response.",
-                latency_ms=latency_ms,
-            )
-            ev = state.record_event(
-                agent_id=request.agent_id,
-                status=resp.status,
-                raw_payload=raw_payload,
-                cleaned_payload=raw_payload,
-                error_caught=resp.error_caught,
-                re_anchor_instruction=resp.re_anchor_instruction,
-                latency_ms=latency_ms,
-                recovery_steps=steps,
-                record_ref=record_ref,
-                detected_columns=detected_columns,
-                extra_columns=extra_columns,
-                trust_score=resp.trust_score,
-                review_flag=resp.review_flag,
-                source_check=resp.source_check,
-            )
-            resp.event_id = ev["id"]
-            return JSONResponse(status_code=409, content=_serialize_resp(resp))
+            if p_status == "TIMEOUT_UNKNOWN":
+                effective_lookup = lookup_webhook or prior_outcome.get("lookup_webhook")
+                lookup_res = await lookup_destination_record(
+                    lookup_webhook=effective_lookup,
+                    idempotency_key=idem_key,
+                    record_ref=record_ref,
+                    email=raw_payload.get("email"),
+                )
+                l_status = lookup_res.get("status")
+
+                if l_status == "FOUND":
+                    state.set_commit_outcome(
+                        idem_key,
+                        "COMMITTED",
+                        record_ref=record_ref,
+                        event_id=prior_outcome.get("event_id"),
+                        detail=lookup_res["detail"],
+                        lookup_webhook=effective_lookup,
+                    )
+                    _mark_lead_seen(raw_payload)
+                    latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                    steps = ["TIMEOUT_RECONCILED", "LOOKUP_FOUND", "CONFIRMED_COMMITTED"]
+                    resp = ProxySyncResponse(
+                        record_ref=record_ref,
+                        idempotency_key=idem_key,
+                        commit_outcome="COMMITTED",
+                        status="CONFIRMED_ALREADY_COMMITTED",
+                        checks_passed=["lookup_confirmed_existing_record"],
+                        recovery_steps=steps,
+                        re_anchor_instruction=(
+                            "Lookup confirmed the first write succeeded before timing out. "
+                            "Do not re-insert; proceed with the existing CRM record."
+                        ),
+                        detected_columns=detected_columns,
+                        extra_columns=extra_columns or None,
+                        cleaned_payload=raw_payload,
+                        pii_masked_payload=masked_payload,
+                        trust_score=100,
+                        review_flag="CLEAN",
+                        source_check="SKIPPED",
+                        forwarded=False,
+                        forward_status_code=lookup_res.get("status_code"),
+                        forward_detail=lookup_res["detail"],
+                        latency_ms=latency_ms,
+                    )
+                    ev = state.record_event(
+                        agent_id=request.agent_id,
+                        status=resp.status,
+                        raw_payload=raw_payload,
+                        cleaned_payload=raw_payload,
+                        error_caught=None,
+                        re_anchor_instruction=resp.re_anchor_instruction,
+                        latency_ms=latency_ms,
+                        recovery_steps=steps,
+                        record_ref=record_ref,
+                        detected_columns=detected_columns,
+                        extra_columns=extra_columns,
+                        trust_score=resp.trust_score,
+                        review_flag=resp.review_flag,
+                        source_check=resp.source_check,
+                        forward_status_code=resp.forward_status_code,
+                        forward_detail=resp.forward_detail,
+                    )
+                    resp.event_id = ev["id"]
+                    return JSONResponse(status_code=200, content=_serialize_resp(resp))
+
+                if l_status == "NOT_FOUND":
+                    state.clear_commit_outcome(idem_key)
+                    extra_checks.append("lookup_confirmed_not_found_safe_retry")
+                else:
+                    return _respond_for_prior_outcome(
+                        prior_outcome=prior_outcome,
+                        idem_key=idem_key,
+                        request=request,
+                        raw_payload=raw_payload,
+                        masked_payload=masked_payload,
+                        record_ref=record_ref,
+                        dest_webhook=dest_webhook,
+                        lookup_webhook=effective_lookup,
+                        detected_columns=detected_columns,
+                        extra_columns=extra_columns,
+                        start_time=start_time,
+                        lookup_detail=lookup_res.get("detail"),
+                    )
 
         # 2. Deterministic Normalized SHA-256 Loop Breaker (>3 repeats inside TTL)
         if state.rules_enabled.get("loop_breaker", True):
@@ -222,6 +417,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 steps = ["FREEZE", "ROLLBACK_PRE_COMMIT", "BREAK_LOOP", "RE_ANCHOR"]
                 resp = ProxySyncResponse(
                     record_ref=record_ref,
+                    idempotency_key=idem_key,
                     status="LOOP_BLOCKED",
                     recovery_steps=steps,
                     error_caught=(
@@ -276,8 +472,9 @@ async def proxy_sync(request: ProxySyncRequest):
             )
             resp = ProxySyncResponse(
                 record_ref=record_ref,
+                idempotency_key=idem_key,
                 status=result["status"],
-                checks_passed=result["checks_passed"],
+                checks_passed=[*extra_checks, *result["checks_passed"]],
                 recovery_steps=steps,
                 error_caught=result["error_caught"],
                 re_anchor_instruction=result["re_anchor_instruction"],
@@ -338,7 +535,7 @@ async def proxy_sync(request: ProxySyncRequest):
             rule_ambiguity_flags=rule_ambiguity_flags,
         )
 
-        checks_passed = list(result["checks_passed"])
+        checks_passed = [*extra_checks, *result["checks_passed"]]
         checks_passed.extend(f"source_matched:{f}" for f in source_result["matched_fields"])
 
         if source_result["source_check"] == "MISMATCH":
@@ -349,6 +546,7 @@ async def proxy_sync(request: ProxySyncRequest):
             )
             resp = ProxySyncResponse(
                 record_ref=record_ref,
+                idempotency_key=idem_key,
                 status="SOURCE_MISMATCH",
                 checks_passed=checks_passed,
                 recovery_steps=steps,
@@ -399,6 +597,7 @@ async def proxy_sync(request: ProxySyncRequest):
             drift_score = min(trust_score, 25)
             resp = ProxySyncResponse(
                 record_ref=record_ref,
+                idempotency_key=idem_key,
                 status="DRIFT_DETECTED",
                 checks_passed=checks_passed,
                 recovery_steps=steps,
@@ -446,6 +645,12 @@ async def proxy_sync(request: ProxySyncRequest):
         checks_passed.append("drift_clear")
         review_forwarded = False
         can_resolve = False
+        http_status = 200
+        commit_outcome: str | None = None
+        review_type = "ambiguity"
+        error_caught: str | None = None
+        re_anchor_instruction: str | None = None
+        event_id = state.allocate_event_id()
 
         if review_flag == "NEEDS_REVIEW":
             final_status = "NEEDS_REVIEW"
@@ -461,7 +666,7 @@ async def proxy_sync(request: ProxySyncRequest):
                 cleaned_payload=cleaned_payload,
                 ambiguity_flags=combined_ambiguity_flags,
                 record_ref=record_ref,
-                event_id=state.total_actions + 1,
+                event_id=event_id,
             )
             review_forwarded = review_res["forwarded"]
             if review_forwarded:
@@ -469,58 +674,127 @@ async def proxy_sync(request: ProxySyncRequest):
 
             forward_res = {
                 "forwarded": False,
+                "outcome": "HELD_FOR_REVIEW",
                 "status_code": None,
                 "detail": review_res["detail"],
             }
         else:
-            final_status = result["status"]
             if dest_webhook:
-                state.set_commit_outcome(idem_key, "IN_FLIGHT", record_ref=record_ref)
-                forward_res = await forward_to_destination(
-                    destination_webhook=dest_webhook,
-                    agent_id=request.agent_id,
-                    root_goal=request.root_goal,
-                    cleaned_payload=cleaned_payload,
-                    record_ref=record_ref,
-                    event_id=state.total_actions + 1,
-                )
-                if forward_res.get("forwarded"):
-                    state.set_commit_outcome(
-                        idem_key,
-                        "COMMITTED",
+                # Re-check atomically after await observe_drift() so concurrent calls can't double-send
+                latest_outcome = state.get_commit_outcome(idem_key)
+                if latest_outcome and latest_outcome.get("status") in (
+                    "IN_FLIGHT",
+                    "COMMITTED",
+                    "TIMEOUT_UNKNOWN",
+                ):
+                    return _respond_for_prior_outcome(
+                        prior_outcome=latest_outcome,
+                        idem_key=idem_key,
+                        request=request,
+                        raw_payload=raw_payload,
+                        masked_payload=masked_cleaned,
                         record_ref=record_ref,
-                        event_id=state.total_actions + 1,
+                        dest_webhook=dest_webhook,
+                        lookup_webhook=lookup_webhook,
+                        detected_columns=result["detected_columns"],
+                        extra_columns=result["extra_columns"],
+                        start_time=start_time,
                     )
-                else:
+
+                state.set_commit_outcome(
+                    idem_key,
+                    "IN_FLIGHT",
+                    record_ref=record_ref,
+                    event_id=event_id,
+                    lookup_webhook=lookup_webhook,
+                )
+                try:
+                    forward_res = await forward_to_destination(
+                        destination_webhook=dest_webhook,
+                        agent_id=request.agent_id,
+                        root_goal=request.root_goal,
+                        cleaned_payload=cleaned_payload,
+                        record_ref=record_ref,
+                        event_id=event_id,
+                        idempotency_key=idem_key,
+                    )
+                except Exception:
                     state.set_commit_outcome(
                         idem_key,
                         "TIMEOUT_UNKNOWN",
                         record_ref=record_ref,
-                        event_id=state.total_actions + 1,
+                        event_id=event_id,
+                        detail="Unexpected exception while forwarding; outcome unconfirmed.",
+                        lookup_webhook=lookup_webhook,
                     )
+                    raise
+
+                commit_outcome = forward_res.get("outcome")
+                if commit_outcome == "COMMITTED":
+                    state.set_commit_outcome(
+                        idem_key,
+                        "COMMITTED",
+                        record_ref=record_ref,
+                        event_id=event_id,
+                        detail=forward_res["detail"],
+                        lookup_webhook=lookup_webhook,
+                    )
+                    final_status = result["status"]
+                    recovery_steps = ["COMMIT_FORWARDED"]
+                    _mark_lead_seen(cleaned_payload)
+                elif commit_outcome == "FAILED_DEFINITELY":
+                    state.clear_commit_outcome(idem_key)
+                    final_status = "DESTINATION_FAILED"
+                    http_status = 502
+                    review_flag = "RETRY_SAFE"
+                    error_caught = forward_res["detail"]
+                    re_anchor_instruction = (
+                        "Destination rejected or failed before receiving the payload; fix the destination "
+                        "issue and retry safely."
+                    )
+                    recovery_steps = ["DESTINATION_REJECTED_SAFE_TO_RETRY"]
+                else:
+                    commit_outcome = "TIMEOUT_UNKNOWN"
+                    state.set_commit_outcome(
+                        idem_key,
+                        "TIMEOUT_UNKNOWN",
+                        record_ref=record_ref,
+                        event_id=event_id,
+                        detail=forward_res["detail"],
+                        lookup_webhook=lookup_webhook,
+                    )
+                    final_status = "TIMEOUT_UNKNOWN"
+                    http_status = 504
+                    can_resolve = True
+                    review_type = "timeout_reconciliation"
+                    review_flag = "NEEDS_REVIEW"
+                    trust_score = min(trust_score, 40)
+                    error_caught = forward_res["detail"]
+                    re_anchor_instruction = (
+                        "Do NOT send a blind duplicate insert. Retry with lookup_webhook enabled or verify "
+                        "in destination CRM and resolve via confirm_committed / allow_retry."
+                    )
+                    recovery_steps = ["TIMEOUT_OUTCOME_UNKNOWN", "HOLD_FOR_VERIFICATION"]
             else:
+                final_status = result["status"]
                 forward_res = {
                     "forwarded": False,
+                    "outcome": "NOT_CONFIGURED",
                     "status_code": None,
                     "detail": "Option B mode: no destination_webhook provided; clean payload returned.",
                 }
-            recovery_steps = ["COMMIT_FORWARDED" if forward_res["forwarded"] else "PASSED_NO_FORWARD"]
-
-            # Mark email & domain seen in RAM only for clean passes (so reviewed items aren't blocked later)
-            if isinstance(cleaned_payload.get("email"), str) and cleaned_payload["email"].strip():
-                email_clean = cleaned_payload["email"].strip().lower()
-                state.mark_email_seen(email_clean)
-                if "@" in email_clean:
-                    state.mark_domain_seen(email_clean.split("@")[-1])
+                recovery_steps = ["PASSED_NO_FORWARD"]
+                _mark_lead_seen(cleaned_payload)
 
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
         ev = state.record_event(
+            event_id=event_id,
             agent_id=request.agent_id,
             status=final_status,
             raw_payload=raw_payload,
             cleaned_payload=cleaned_payload,
-            error_caught=None,
-            re_anchor_instruction=None,
+            error_caught=error_caught,
+            re_anchor_instruction=re_anchor_instruction,
             latency_ms=latency_ms,
             recovery_steps=recovery_steps,
             drift_mode=drift_result["mode"],
@@ -545,16 +819,23 @@ async def proxy_sync(request: ProxySyncRequest):
                 agent_id=request.agent_id,
                 root_goal=request.root_goal,
                 destination_webhook=dest_webhook,
+                lookup_webhook=lookup_webhook,
                 record_ref=record_ref,
                 cleaned_payload=cleaned_payload,
+                idem_key=idem_key,
+                review_type=review_type,
             )
 
         resp = ProxySyncResponse(
             event_id=ev["id"],
             record_ref=record_ref,
+            idempotency_key=idem_key,
+            commit_outcome=commit_outcome,
             status=final_status,
             checks_passed=checks_passed,
             recovery_steps=recovery_steps,
+            error_caught=error_caught,
+            re_anchor_instruction=re_anchor_instruction,
             detected_columns=result["detected_columns"],
             extra_columns=result["extra_columns"] or None,
             cleaned_payload=cleaned_payload,
@@ -572,7 +853,7 @@ async def proxy_sync(request: ProxySyncRequest):
             source_notes=source_result["notes"],
             latency_ms=latency_ms,
         )
-        return JSONResponse(status_code=200, content=_serialize_resp(resp))
+        return JSONResponse(status_code=http_status, content=_serialize_resp(resp))
     finally:
         token_map.clear()
         source_text = None
@@ -600,10 +881,78 @@ async def resolve_review_event(event_id: int, req: ResolveReviewRequest):
             content={"error": "Pending review event not found or already resolved."},
         )
 
+    final_payload = dict(pending["cleaned_payload"])
+    if req.updated_payload:
+        for k, v in req.updated_payload.items():
+            final_payload[k] = v.strip() if isinstance(v, str) else v
+
+    dest_webhook = pending.get("destination_webhook")
+    lookup_webhook = pending.get("lookup_webhook")
+    record_ref = pending.get("record_ref")
+    idem_key = pending.get("idem_key") or state.build_idempotency_key(
+        agent_id=pending["agent_id"],
+        fingerprint=compute_normalized_loop_hash(final_payload, agent_id=pending["agent_id"]),
+        record_ref=record_ref,
+    )
+
+    if req.action == "confirm_committed":
+        state.set_commit_outcome(
+            idem_key,
+            "COMMITTED",
+            record_ref=record_ref,
+            event_id=event_id,
+            detail="Human reviewer confirmed record is already saved in destination.",
+            lookup_webhook=lookup_webhook,
+        )
+        _mark_lead_seen(final_payload)
+        state.pop_pending_review(event_id)
+        steps = list(ev.get("recovery_steps") or [])
+        steps.append("HUMAN_CONFIRMED_COMMITTED")
+        updated = state.update_event(
+            event_id,
+            {
+                "status": "CONFIRMED_ALREADY_COMMITTED",
+                "review_flag": "CLEAN",
+                "can_resolve": False,
+                "trust_score": 100,
+                "forwarded": False,
+                "forward_detail": "Human confirmed record already exists in CRM; duplicate write prevented.",
+                "error_caught": None,
+                "recovery_steps": steps,
+            },
+        )
+        return {"event": updated}
+
+    if req.action == "allow_retry":
+        state.clear_commit_outcome(idem_key)
+        state.pop_pending_review(event_id)
+        steps = list(ev.get("recovery_steps") or [])
+        steps.append("HUMAN_VERIFIED_NOT_SAVED_RETRY_ALLOWED")
+        updated = state.update_event(
+            event_id,
+            {
+                "status": "DESTINATION_FAILED",
+                "review_flag": "RETRY_SAFE",
+                "can_resolve": False,
+                "forwarded": False,
+                "forward_detail": (
+                    "Human verified record was NOT saved in CRM; idempotency hold cleared so retry is allowed."
+                ),
+                "recovery_steps": steps,
+            },
+        )
+        return {"event": updated}
+
     if req.action == "reject":
         state.pop_pending_review(event_id)
         steps = list(ev.get("recovery_steps") or [])
         steps.append("HUMAN_CANCELLED")
+        detail = "Cancelled by human reviewer; CRM write aborted and RAM flushed."
+        if pending.get("review_type") == "timeout_reconciliation":
+            detail = (
+                "Review closed by human; TIMEOUT_UNKNOWN blind-retry hold remains active until TTL "
+                "expires (use allow_retry if confirmed unsaved)."
+            )
         updated = state.update_event(
             event_id,
             {
@@ -612,7 +961,7 @@ async def resolve_review_event(event_id: int, req: ResolveReviewRequest):
                 "can_resolve": False,
                 "forwarded": False,
                 "forward_status_code": None,
-                "forward_detail": "Cancelled by human reviewer; CRM write aborted and RAM flushed.",
+                "forward_detail": detail,
                 "recovery_steps": steps,
             },
         )
@@ -625,35 +974,110 @@ async def resolve_review_event(event_id: int, req: ResolveReviewRequest):
             content={"error": "Global FREEZE ALL switch is active. Resume agents before approving."},
         )
 
-    final_payload = dict(pending["cleaned_payload"])
-    if req.updated_payload:
-        for k, v in req.updated_payload.items():
-            final_payload[k] = v.strip() if isinstance(v, str) else v
-
-    dest_webhook = pending.get("destination_webhook")
-    record_ref = pending.get("record_ref")
-    idem_key = state.build_idempotency_key(
-        agent_id=pending["agent_id"],
-        payload=final_payload,
-        record_ref=record_ref,
-        fingerprint=compute_normalized_loop_hash(final_payload, agent_id=pending["agent_id"]),
-    )
+    if not record_ref and req.updated_payload:
+        idem_key = state.build_idempotency_key(
+            agent_id=pending["agent_id"],
+            fingerprint=compute_normalized_loop_hash(final_payload, agent_id=pending["agent_id"]),
+            record_ref=None,
+        )
 
     if dest_webhook:
-        state.set_commit_outcome(idem_key, "IN_FLIGHT", record_ref=record_ref, event_id=event_id)
-        forward_res = await forward_to_destination(
-            destination_webhook=dest_webhook,
-            agent_id=pending["agent_id"],
-            root_goal=pending["root_goal"],
-            cleaned_payload=final_payload,
-            record_ref=record_ref,
-            event_id=event_id,
-        )
+        latest_outcome = state.get_commit_outcome(idem_key)
+        if latest_outcome and latest_outcome.get("status") in ("IN_FLIGHT", "COMMITTED"):
+            return JSONResponse(
+                status_code=409 if latest_outcome.get("status") == "IN_FLIGHT" else 200,
+                content={
+                    "error": f"Write already {latest_outcome.get('status')} for key '{idem_key}'.",
+                    "event": ev,
+                },
+            )
+
         state.set_commit_outcome(
             idem_key,
-            "COMMITTED" if forward_res.get("forwarded") else "TIMEOUT_UNKNOWN",
+            "IN_FLIGHT",
             record_ref=record_ref,
             event_id=event_id,
+            lookup_webhook=lookup_webhook,
+        )
+        try:
+            forward_res = await forward_to_destination(
+                destination_webhook=dest_webhook,
+                agent_id=pending["agent_id"],
+                root_goal=pending["root_goal"],
+                cleaned_payload=final_payload,
+                record_ref=record_ref,
+                event_id=event_id,
+                idempotency_key=idem_key,
+            )
+        except Exception:
+            state.set_commit_outcome(
+                idem_key,
+                "TIMEOUT_UNKNOWN",
+                record_ref=record_ref,
+                event_id=event_id,
+                detail="Unexpected exception during human-approved forward; outcome unconfirmed.",
+                lookup_webhook=lookup_webhook,
+            )
+            raise
+
+        outcome = forward_res.get("outcome")
+        if outcome == "FAILED_DEFINITELY":
+            state.clear_commit_outcome(idem_key)
+            steps = list(ev.get("recovery_steps") or [])
+            steps.append("HUMAN_APPROVE_FORWARD_FAILED")
+            updated = state.update_event(
+                event_id,
+                {
+                    "status": "DESTINATION_FAILED",
+                    "review_flag": "NEEDS_REVIEW",
+                    "can_resolve": True,
+                    "cleaned_payload": final_payload,
+                    "forwarded": False,
+                    "forward_status_code": forward_res["status_code"],
+                    "forward_detail": forward_res["detail"],
+                    "error_caught": forward_res["detail"],
+                    "recovery_steps": steps,
+                },
+            )
+            return JSONResponse(status_code=502, content={"event": updated})
+
+        if outcome != "COMMITTED":
+            state.set_commit_outcome(
+                idem_key,
+                "TIMEOUT_UNKNOWN",
+                record_ref=record_ref,
+                event_id=event_id,
+                detail=forward_res["detail"],
+                lookup_webhook=lookup_webhook,
+            )
+            pending["review_type"] = "timeout_reconciliation"
+            pending["idem_key"] = idem_key
+            pending["cleaned_payload"] = dict(final_payload)
+            steps = list(ev.get("recovery_steps") or [])
+            steps.append("HUMAN_APPROVE_TIMEOUT_UNKNOWN")
+            updated = state.update_event(
+                event_id,
+                {
+                    "status": "TIMEOUT_UNKNOWN",
+                    "review_flag": "NEEDS_REVIEW",
+                    "can_resolve": True,
+                    "cleaned_payload": final_payload,
+                    "forwarded": False,
+                    "forward_status_code": forward_res["status_code"],
+                    "forward_detail": forward_res["detail"],
+                    "error_caught": forward_res["detail"],
+                    "recovery_steps": steps,
+                },
+            )
+            return JSONResponse(status_code=504, content={"event": updated})
+
+        state.set_commit_outcome(
+            idem_key,
+            "COMMITTED",
+            record_ref=record_ref,
+            event_id=event_id,
+            detail=forward_res["detail"],
+            lookup_webhook=lookup_webhook,
         )
     else:
         forward_res = {
@@ -662,12 +1086,7 @@ async def resolve_review_event(event_id: int, req: ResolveReviewRequest):
             "detail": "Approved by human reviewer (no destination_webhook configured).",
         }
 
-    if isinstance(final_payload.get("email"), str) and final_payload["email"].strip():
-        email_clean = final_payload["email"].strip().lower()
-        state.mark_email_seen(email_clean)
-        if "@" in email_clean:
-            state.mark_domain_seen(email_clean.split("@")[-1])
-
+    _mark_lead_seen(final_payload)
     state.pop_pending_review(event_id)
     steps = list(ev.get("recovery_steps") or [])
     steps.append("HUMAN_APPROVED_RESUMED")
@@ -686,6 +1105,7 @@ async def resolve_review_event(event_id: int, req: ResolveReviewRequest):
             "forwarded": forward_res["forwarded"],
             "forward_status_code": forward_res["status_code"],
             "forward_detail": forward_res["detail"],
+            "error_caught": None,
             "recovery_steps": steps,
         },
     )
