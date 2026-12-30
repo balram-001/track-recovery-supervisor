@@ -34,6 +34,10 @@ class EphemeralState:
         # RAM-only pending NEEDS_REVIEW context keyed by event_id
         self.pending_reviews: dict[int, dict[str, Any]] = {}
 
+        # RAM-only idempotency / commit outcome tracker:
+        # {idem_key: {"status": "IN_FLIGHT"|"COMMITTED"|"TIMEOUT_UNKNOWN", "ts": float, "record_ref": str|None, "event_id": int|None}}
+        self._commit_outcomes: dict[str, dict[str, Any]] = {}
+
         # KPI metrics
         self.total_actions: int = 0
         self.clean_pass: int = 0
@@ -48,6 +52,46 @@ class EphemeralState:
         expired = [k for k, ts in store.items() if (now - ts) > self.ttl_seconds]
         for k in expired:
             del store[k]
+
+    def _purge_expired_commits(self) -> None:
+        now = time.time()
+        expired = [
+            k
+            for k, v in self._commit_outcomes.items()
+            if (now - v.get("ts", 0.0)) > self.ttl_seconds
+        ]
+        for k in expired:
+            del self._commit_outcomes[k]
+
+    def build_idempotency_key(
+        self,
+        agent_id: str,
+        payload: dict[str, Any],
+        record_ref: str | None = None,
+        fingerprint: str | None = None,
+    ) -> str:
+        if record_ref and record_ref.strip():
+            return f"{agent_id}:ref:{record_ref.strip()}"
+        return f"{agent_id}:fp:{fingerprint or ''}:{sorted(payload.items())}"
+
+    def get_commit_outcome(self, idem_key: str) -> dict[str, Any] | None:
+        self._purge_expired_commits()
+        return self._commit_outcomes.get(idem_key)
+
+    def set_commit_outcome(
+        self,
+        idem_key: str,
+        status: str,
+        record_ref: str | None = None,
+        event_id: int | None = None,
+    ) -> None:
+        self._purge_expired_commits()
+        self._commit_outcomes[idem_key] = {
+            "status": status,
+            "ts": time.time(),
+            "record_ref": record_ref,
+            "event_id": event_id,
+        }
 
     def get_active_emails(self) -> set[str]:
         self._purge_expired_map(self._seen_emails)
@@ -151,6 +195,7 @@ class EphemeralState:
             "DRIFT_DETECTED",
             "SOURCE_MISMATCH",
             "NEEDS_REVIEW",
+            "TIMEOUT_UNKNOWN",
         ):
             self.caught_and_fixed += 1
 
