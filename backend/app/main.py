@@ -237,7 +237,9 @@ def _respond_for_prior_outcome(
     return JSONResponse(status_code=409, content=_serialize_resp(resp))
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health_check():
+    return {"status": "ok", "disk_storage_bytes": 0, "frozen_all": state.frozen_all}
 def health_check():
     return {"status": "ok", "disk_storage_bytes": 0, "frozen_all": state.frozen_all}
 
