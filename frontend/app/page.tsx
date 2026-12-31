@@ -19,6 +19,8 @@ interface Kpis {
 interface ControlEvent {
   id: number;
   record_ref?: string | null;
+  idempotency_key?: string | null;
+  commit_outcome?: string | null;
   timestamp: string;
   agent_id: string;
   status: string;
@@ -42,6 +44,18 @@ interface ControlEvent {
   ambiguity_flags?: string[];
   latency_ms: number;
 }
+
+interface LastTimeoutTest {
+  payload: Record<string, unknown>;
+  recordRef: string;
+  destUrl: string;
+}
+
+type ResolveAction =
+  | "approve"
+  | "reject"
+  | "confirm_committed"
+  | "allow_retry";
 
 const RULE_META: Record<string, { label: string; desc: string }> = {
   block_duplicates: {
@@ -106,17 +120,31 @@ function getStatusBadgeClass(status: string, isDark: boolean): string {
   switch (status) {
     case "PASSED":
     case "APPROVED_BY_HUMAN":
+    case "CONFIRMED_ALREADY_COMMITTED":
       return isDark
         ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
         : "bg-emerald-50 text-emerald-700 border-emerald-200";
+    case "ALREADY_COMMITTED":
+      return isDark
+        ? "bg-teal-500/15 text-teal-300 border-teal-500/40"
+        : "bg-teal-50 text-teal-700 border-teal-200";
     case "AUTO_FIXED_AND_PASSED":
       return isDark
         ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
         : "bg-sky-50 text-sky-700 border-sky-200";
+    case "IN_FLIGHT":
+      return isDark
+        ? "bg-indigo-500/15 text-indigo-300 border-indigo-500/40"
+        : "bg-indigo-50 text-indigo-700 border-indigo-200";
     case "NEEDS_REVIEW":
       return isDark
         ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
         : "bg-amber-50 text-amber-700 border-amber-200";
+    case "TIMEOUT_UNKNOWN":
+      return isDark
+        ? "bg-amber-500/25 text-amber-200 border-amber-400/60"
+        : "bg-amber-100 text-amber-900 border-amber-400";
+    case "DESTINATION_FAILED":
     case "SOURCE_MISMATCH":
     case "REJECTED_BY_HUMAN":
       return isDark
@@ -222,6 +250,12 @@ export default function ControlRoomPage() {
   const [busyResolve, setBusyResolve] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  // Timeout / Idempotency simulator controls
+  const [simDestUrl, setSimDestUrl] = useState<string>("");
+  const [simLookupUrl, setSimLookupUrl] = useState<string>("");
+  const [lastTimeoutTest, setLastTimeoutTest] =
+    useState<LastTimeoutTest | null>(null);
+
   const toggleTheme = () => {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
   };
@@ -264,7 +298,7 @@ export default function ControlRoomPage() {
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(null), 3500);
+    setTimeout(() => setToastMsg(null), 4000);
   };
 
   const handleToggleRule = async (ruleName: string, currentVal: boolean) => {
@@ -316,7 +350,7 @@ export default function ControlRoomPage() {
 
   const handleResolveReview = async (
     eventId: number,
-    action: "approve" | "reject",
+    action: ResolveAction,
     updatedPayload?: Record<string, unknown>
   ) => {
     setBusyResolve(true);
@@ -333,18 +367,29 @@ export default function ControlRoomPage() {
         }
       );
       const data: { event?: ControlEvent; error?: string } = await res.json();
+      const updatedEvent = data.event;
+      if (updatedEvent) {
+        setModalEvent((prev) =>
+          prev && prev.id === eventId ? updatedEvent : prev
+        );
+      }
       if (!res.ok) {
-        showToast(data.error || "Could not resolve review event.");
+        showToast(
+          data.error ||
+            updatedEvent?.error_caught ||
+            `Could not resolve event #${eventId} (HTTP ${res.status}).`
+        );
+        await fetchDashboard();
         return;
       }
-      if (data.event) {
-        setModalEvent(data.event);
-      }
-      showToast(
-        action === "approve"
-          ? `Event #${eventId} approved & resumed!`
-          : `Event #${eventId} cancelled — CRM write aborted.`
-      );
+
+      const toastByAction: Record<ResolveAction, string> = {
+        approve: `Event #${eventId} approved & resumed!`,
+        reject: `Event #${eventId} cancelled — CRM write aborted.`,
+        confirm_committed: `Event #${eventId} marked Already Saved — duplicate write blocked.`,
+        allow_retry: `Event #${eventId} marked Not Saved — hold cleared, safe to retry.`,
+      };
+      showToast(toastByAction[action]);
       await fetchDashboard();
     } catch {
       showToast("Could not reach backend to resolve this review.");
@@ -357,7 +402,9 @@ export default function ControlRoomPage() {
     simId: string,
     payload: Record<string, unknown>,
     sourceText?: string,
-    recordRef?: string
+    recordRef?: string,
+    destinationWebhook?: string,
+    lookupWebhook?: string
   ) => {
     setBusySim(simId);
     try {
@@ -371,6 +418,12 @@ export default function ControlRoomPage() {
       }
       if (recordRef) {
         body.record_ref = recordRef;
+      }
+      if (destinationWebhook) {
+        body.destination_webhook = destinationWebhook;
+      }
+      if (lookupWebhook) {
+        body.lookup_webhook = lookupWebhook;
       }
 
       const res = await fetch(`${API_BASE}/v1/proxy/sync`, {
@@ -388,15 +441,17 @@ export default function ControlRoomPage() {
         typeof data.trust_score === "number"
           ? ` · Trust ${data.trust_score}/100`
           : "";
-      const sourcePart = data.source_check ? ` · Source ${data.source_check}` : "";
+      const sourcePart = data.source_check
+        ? ` · Source ${data.source_check}`
+        : "";
       showToast(
-        `Result: ${data.status || res.status}${scorePart}${sourcePart} (${
+        `HTTP ${res.status} · ${data.status || res.status}${scorePart}${sourcePart} (${
           data.latency_ms ?? 0
         } ms)`
       );
       await fetchDashboard();
     } catch {
-      showToast("Simulation request failed — start the FastAPI server.");
+      showToast("Simulation request failed — check backend status.");
     } finally {
       setBusySim(null);
     }
@@ -418,6 +473,15 @@ export default function ControlRoomPage() {
     (selectedEvent?.mismatched_fields || []).map((m) => m.field)
   );
 
+  const selectedIsTimeoutReview =
+    selectedEvent?.status === "TIMEOUT_UNKNOWN" &&
+    selectedEvent?.can_resolve !== false;
+  const selectedNeedsHumanAction =
+    (selectedEvent?.status === "NEEDS_REVIEW" &&
+      selectedEvent?.can_resolve !== false) ||
+    (selectedEvent?.status === "DESTINATION_FAILED" &&
+      selectedEvent?.can_resolve === true);
+
   // Theme helper tokens (White priority)
   const cardCls = isDark
     ? "rounded-xl border border-slate-800 bg-slate-900/70"
@@ -428,6 +492,9 @@ export default function ControlRoomPage() {
   const borderCls = isDark ? "border-slate-800" : "border-slate-200";
   const titleCls = isDark ? "text-white" : "text-slate-900";
   const mutedCls = isDark ? "text-slate-400" : "text-slate-500";
+  const inputCls = isDark
+    ? "rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+    : "rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none";
 
   return (
     <div
@@ -661,8 +728,8 @@ export default function ControlRoomPage() {
                 Quick Test Simulator
               </h2>
               <p className={`text-xs ${mutedCls}`}>
-                Test core rules and Day 4 source-grounding cases here without
-                opening /docs
+                Test core rules, source-grounding, and timeout/idempotency
+                states right here
               </p>
             </div>
 
@@ -939,6 +1006,138 @@ export default function ControlRoomPage() {
                   : "Ambiguous Date (03/04/25)"}
               </button>
             </div>
+
+            {/* Timeout & Idempotency Tests */}
+            <div
+              className={`flex flex-col gap-2.5 border-t pt-3 ${borderCls}`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`text-[11px] font-semibold uppercase tracking-wider ${mutedCls}`}
+                >
+                  Timeout &amp; Retry:
+                </span>
+
+                <button
+                  type="button"
+                  disabled={!backendOnline || busySim !== null}
+                  onClick={() => {
+                    const tag = randomTag();
+                    const ref = `fail_${tag}`;
+                    const payload = {
+                      full_name: "Karan Rao",
+                      email: `karan@connect-${tag}.in`,
+                      company: "Kiran Logistics",
+                      phone: "+919820123456",
+                    };
+                    runSimulation(
+                      "dest_fail",
+                      payload,
+                      undefined,
+                      ref,
+                      "https://nonexistent.invalid/webhook"
+                    );
+                  }}
+                  className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                    isDark
+                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+                      : "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
+                  }`}
+                >
+                  {busySim === "dest_fail"
+                    ? "Sending..."
+                    : "Connect Fail (502)"}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!backendOnline || busySim !== null}
+                  onClick={() => {
+                    const dest = simDestUrl.trim();
+                    if (!dest) {
+                      showToast(
+                        "Paste a 504 / slow destination webhook URL in the box below first."
+                      );
+                      return;
+                    }
+                    const tag = randomTag();
+                    const ref = `timeout_${tag}`;
+                    const payload = {
+                      full_name: "Asha Verma",
+                      email: `asha@mehta-${tag}.in`,
+                      company: "Mehta Traders",
+                      phone: "+919820654321",
+                    };
+                    setLastTimeoutTest({ payload, recordRef: ref, destUrl: dest });
+                    runSimulation(
+                      "sim_timeout",
+                      payload,
+                      undefined,
+                      ref,
+                      dest,
+                      simLookupUrl.trim() || undefined
+                    );
+                  }}
+                  className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                    isDark
+                      ? "border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                      : "border-amber-300 bg-amber-100 text-amber-900 hover:bg-amber-200/70"
+                  }`}
+                >
+                  {busySim === "sim_timeout"
+                    ? "Waiting..."
+                    : "Simulate Timeout"}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    !backendOnline || busySim !== null || !lastTimeoutTest
+                  }
+                  onClick={() => {
+                    if (!lastTimeoutTest) return;
+                    runSimulation(
+                      "retry_same",
+                      lastTimeoutTest.payload,
+                      undefined,
+                      lastTimeoutTest.recordRef,
+                      lastTimeoutTest.destUrl,
+                      simLookupUrl.trim() || undefined
+                    );
+                  }}
+                  className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isDark
+                      ? "border-teal-500/40 bg-teal-500/10 text-teal-300 hover:bg-teal-500/20"
+                      : "border-teal-200 bg-teal-50 text-teal-700 hover:bg-teal-100"
+                  }`}
+                >
+                  {busySim === "retry_same"
+                    ? "Retrying..."
+                    : lastTimeoutTest
+                    ? `Retry Same Ref (${lastTimeoutTest.recordRef})`
+                    : "Retry Same Ref"}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="url"
+                  value={simDestUrl}
+                  onChange={(e) => setSimDestUrl(e.target.value)}
+                  placeholder="Destination webhook URL (e.g. mock 504 or slow endpoint)"
+                  aria-label="Destination webhook URL for timeout test"
+                  className={inputCls}
+                />
+                <input
+                  type="url"
+                  value={simLookupUrl}
+                  onChange={(e) => setSimLookupUrl(e.target.value)}
+                  placeholder="Optional lookup_webhook GET URL (returns found: true)"
+                  aria-label="Optional lookup webhook URL"
+                  className={inputCls}
+                />
+              </div>
+            </div>
           </div>
         </section>
 
@@ -974,8 +1173,14 @@ export default function ControlRoomPage() {
                 >
                   {events.map((ev) => {
                     const isSelected = selectedEvent?.id === ev.id;
+                    const isTimeoutReview =
+                      ev.status === "TIMEOUT_UNKNOWN" &&
+                      ev.can_resolve !== false;
                     const needsHumanAction =
-                      ev.status === "NEEDS_REVIEW" && ev.can_resolve !== false;
+                      (ev.status === "NEEDS_REVIEW" &&
+                        ev.can_resolve !== false) ||
+                      (ev.status === "DESTINATION_FAILED" &&
+                        ev.can_resolve === true);
                     const hasExtra =
                       Array.isArray(ev.extra_columns) &&
                       ev.extra_columns.length > 0;
@@ -1079,14 +1284,49 @@ export default function ControlRoomPage() {
                             )}
                           </div>
 
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span
-                              className={`font-mono text-xs ${
+                              className={`mr-0.5 font-mono text-xs ${
                                 isDark ? "text-sky-400" : "text-sky-600"
                               }`}
                             >
                               {ev.latency_ms} ms
                             </span>
+
+                            {isTimeoutReview && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={!backendOnline || busyResolve}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleResolveReview(
+                                      ev.id,
+                                      "confirm_committed"
+                                    );
+                                  }}
+                                  className="cursor-pointer rounded-md border border-emerald-600 bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                                >
+                                  Already Saved (Close)
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!backendOnline || busyResolve}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleResolveReview(ev.id, "allow_retry");
+                                  }}
+                                  className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                                    isDark
+                                      ? "border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                                      : "border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100"
+                                  }`}
+                                >
+                                  Not Saved (Allow Retry)
+                                </button>
+                              </>
+                            )}
+
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1214,23 +1454,59 @@ export default function ControlRoomPage() {
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setModalEvent(selectedEvent)}
-                    className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                      selectedEvent.status === "NEEDS_REVIEW" &&
-                      selectedEvent.can_resolve !== false
-                        ? "border-amber-500 bg-amber-500 text-white hover:bg-amber-600"
-                        : isDark
-                        ? "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
-                        : "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
-                    }`}
-                  >
-                    {selectedEvent.status === "NEEDS_REVIEW" &&
-                    selectedEvent.can_resolve !== false
-                      ? "Review & Approve / Cancel"
-                      : "Open Red/Green Diff Modal"}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedIsTimeoutReview && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!backendOnline || busyResolve}
+                          onClick={() =>
+                            handleResolveReview(
+                              selectedEvent.id,
+                              "confirm_committed"
+                            )
+                          }
+                          className="cursor-pointer rounded-lg border border-emerald-600 bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                        >
+                          {busyResolve
+                            ? "Saving..."
+                            : "Already Saved (Close)"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!backendOnline || busyResolve}
+                          onClick={() =>
+                            handleResolveReview(selectedEvent.id, "allow_retry")
+                          }
+                          className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                            isDark
+                              ? "border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                              : "border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100"
+                          }`}
+                        >
+                          {busyResolve
+                            ? "Clearing..."
+                            : "Not Saved (Allow Retry)"}
+                        </button>
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setModalEvent(selectedEvent)}
+                      className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                        selectedNeedsHumanAction
+                          ? "border-amber-500 bg-amber-500 text-white hover:bg-amber-600"
+                          : isDark
+                          ? "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                          : "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
+                      }`}
+                    >
+                      {selectedNeedsHumanAction
+                        ? "Review & Approve / Cancel"
+                        : "Open Red/Green Diff Modal"}
+                    </button>
+                  </div>
                 </div>
 
                 {selectedEvent.recovery_steps &&
@@ -1252,7 +1528,8 @@ export default function ControlRoomPage() {
                   )}
 
                 {(selectedEvent.error_caught ||
-                  selectedEvent.re_anchor_instruction) && (
+                  selectedEvent.re_anchor_instruction ||
+                  selectedEvent.forward_detail) && (
                   <div
                     className={`mt-3 rounded-lg border p-3 text-xs ${
                       isDark
@@ -1284,6 +1561,16 @@ export default function ControlRoomPage() {
                           Re-Anchor Instruction:
                         </span>{" "}
                         {selectedEvent.re_anchor_instruction}
+                      </p>
+                    )}
+                    {selectedEvent.forward_detail && (
+                      <p
+                        className={`mt-1 ${
+                          isDark ? "text-slate-300" : "text-slate-700"
+                        }`}
+                      >
+                        <span className="font-semibold">Outcome Detail:</span>{" "}
+                        {selectedEvent.forward_detail}
                       </p>
                     )}
                   </div>
