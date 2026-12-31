@@ -52,3 +52,9 @@ cd frontend
 npm install
 npm run dev
 ```
+
+## Proxy Crash & RAM-Only Limitations
+
+- **Ephemeral state (`disk_storage_bytes: 0`):** Active `IN_FLIGHT`, `COMMITTED`, and `TIMEOUT_UNKNOWN` locks live in single-process RAM for zero-PII storage.
+- **Restart reconciliation:** Outbound calls forward `Idempotency-Key`, `X-Record-Ref`, and `X-Event-Id`. When `lookup_webhook` is configured, the proxy runs a pre-write lookup before forwarding so retries after a proxy restart can detect already-saved records (and fail closed into `TIMEOUT_UNKNOWN` if lookup is unreachable).
+- **Hard mid-write crash trade-off:** Because a hard proxy crash mid-write wipes single-process RAM, strict race-free duplicate prevention still depends on destination-side deduplication on `idempotency_key` (or storing only hashed key states outside single-process RAM in a future production tier, without storing raw PII).
