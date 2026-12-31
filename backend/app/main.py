@@ -240,9 +240,6 @@ def _respond_for_prior_outcome(
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     return {"status": "ok", "disk_storage_bytes": 0, "frozen_all": state.frozen_all}
-def health_check():
-    return {"status": "ok", "disk_storage_bytes": 0, "frozen_all": state.frozen_all}
-
 
 @app.post("/v1/proxy/sync", response_model=ProxySyncResponse)
 async def proxy_sync(request: ProxySyncRequest):
